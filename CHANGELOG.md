@@ -1,0 +1,9 @@
+# Changelog
+
+All notable project changes are documented here.
+
+## [0.1.0] - 2026-12-01
+
+### Added
+- Initial project repository.
+- Project documentation structure.
