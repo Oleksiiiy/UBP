@@ -1,0 +1,1627 @@
+UBP — Архітектурний документ (Phase 0)
+30 лист. 2026 р. · @VOLODYMYR
+0. Резюме
+UBP будується як один Django-проєкт (Modular Monolith) із чотирма шарами: Platform Kernel → Business Core → Capability-модулі → Галузеві модулі. Залежності йдуть лише вниз, а модулі взаємодіють через публічні сервіси та події. Документ відповідає на всі 23 пункти Завдання №1 і 30 пунктів розділу 24 ТЗ v5.0. Коду, файлів проєкту, залежностей і міграцій не створено.
+Ключові рішення (детально — у відповідних розділах):
+1.  Tenancy: одна база PostgreSQL, одна схема, business_id у кожному бізнес-записі. Захист у два рівні: tenant-aware менеджери Django + PostgreSQL Row-Level Security на всіх tenant-таблицях.
+2.  Ідентифікатори: UUIDv7 як первинні ключі всіх сутностей; людські номери (замовлення, рахунки) — окремі послідовності в межах бізнесу.
+3.  Доступ — чотири незалежні механізми з однією точкою перевірки AccessService: Feature Flag → активність модуля → Entitlement тарифу → дозвіл ролі (+ object-level політика).
+4.  Події: типізовані версіоновані події, Transactional Outbox у тій самій транзакції, релей через Celery, ідемпотентні споживачі.
+5.  Каталог: спільна таблиця позицій + 1:1 галузеві розширення + типізовані користувацькі атрибути з JSON Schema. Не «широка таблиця» і не чистий EAV.
+6.  Гроші: Payment (платіжна операція) ≠ MoneyTransaction (рух коштів) ≠ JournalEntry (бухгалтерська проводка). Три різні застосунки, зв'язок — через події та посилання.
+7.  Website Builder: сторінка — версіонований JSON-документ блоків, перевірений JSON Schema. Рендеринг лише на сервері через Django-шаблони блоків, без жодного виконуваного коду з блоків. Шаблони й Drag & Drop пишуть у той самий формат.
+8.  AI: єдиний Orchestrator з адаптерами провайдерів (Gemini, Ollama). Кожна AI-функція — зареєстроване завдання зі схемою виводу. Результат — завжди AISuggestion, яку застосовує людина через доменний сервіс.
+9.  Workflow: граф у версіонованому JSON, інтерпретатор на Celery, вузли — лише зареєстровані типи з JSON Schema, жорсткі ліміти кроків, циклів і глибини.
+10.  Billing: ціни, ліміти й тарифи — дані (версіоновані), а не код; один EntitlementService для всіх модулів.
+Виявлені суперечності між документами (потрібне ваше рішення, див. розділ 27):
+Тема
+Завдання №1
+ТЗ v5.0
+Як закладено в архітектуру
+Ціни
+Starter $29, Professional $59, Business $99, Enterprise — індивідуально
+Орієнтир $20/міс, один тариф
+Будь-яка кількість тарифів і цін через Super Admin; стартові значення — ваше рішення
+Освіта й заходи
+Два модулі: Education & Training, Events & Conferences
+Один модуль Education & Events
+Два модулі на спільному capability-модулі programs
+Перелік галузей
+12 галузей, кожну потрібно описати
+6 основних + майбутні (у т.ч. Medicine, Legal, Sports)
+Описано всі 12 + принцип додавання решти
+Порядок етапів
+—
+Billing — Phase 13, Localization — Phase 15
+Пропоную перенести Entitlements та i18n-інфраструктуру в Core (Phase 2): переробляти їх пізніше дорожче
+Прогалини, яких немає в жодному документі: акаунти кінцевих клієнтів на публічних сайтах (кабінет студента, історія замовлень), фіскалізація ПРРО для українських роздрібних продажів і ресторанів, юрисдикція платформи для прийому платежів. Усі три винесено в питання.
+1. Загальна архітектурна схема
+Кожен шар викликає лише публічні сервіси шарів нижче; шар нижче дізнається про верхні тільки через події або реєстри (модуль реєструє свої типи замовлень, блоки, тригери в Core, а Core їх не імпортує).
+Три інтерфейси — один код, різні точки входу:
+Інтерфейс
+Хост
+Автентифікація
+Рендеринг
+Публічні сайти
+{slug}.ubp-домен або власний домен
+Анонімно; опційно кабінет клієнта (питання Q4)
+Серверний Django-рендер опублікованого знімка сторінки, кеш у Redis/CDN, мінімум JS
+Business Dashboard
+app.ubp-домен/b/{business_slug}/
+Сесія Django + CSRF, 2FA за бажанням
+Django-шаблони + Tailwind + Alpine.js; Builder і Workflow Editor — Alpine/Vanilla JS-застосунки поверх API
+Super Admin
+admin.ubp-домен (окремий хост)
+Окремий прапорець is_platform_staff, обов'язкова 2FA, опційний IP-allowlist
+Власний інтерфейс на тій самій дизайн-системі; Django Admin — лише технічний інструмент розробника
+REST API
+api.ubp-домен/v1/
+Сесія (для власного фронтенду), пізніше API-ключі бізнесу
+JSON, OpenAPI
+Чому саме так. Серверний рендеринг із Alpine.js дає простий деплой і SEO без SPA-фреймворку, що відповідає погодженому стеку. Два складні редактори (Builder, Workflow) — єдині місця з великим обсягом клієнтського JS; вони ізольовані та працюють лише через API. Альтернатива (окремий SPA на React/Vue) відхилена: змінює стек і подвоює обсяг роботи.
+2. Структура Django-проєкту
+Один репозиторій, один Django-проєкт ubp, чотири пакети застосунків за шарами. Кожен застосунок має однакову внутрішню форму, тож новий модуль копіює відомий шаблон.
+ubp/                              # корінь репозиторію
+├── config/                       # settings (base/dev/test/prod), urls, asgi/wsgi, celery.py
+├── ubp/
+│   ├── platform/                 # Platform Kernel — не залежить від жодного іншого шару
+│   │   ├── kernel/               # базові моделі, Money, StateMachine, tenant context, помилки
+│   │   ├── identity/  businesses/  access/  modules/  configuration/
+│   │   ├── entitlements/  billing/  events/  audit/  files/
+│   │   ├── notifications/  localization/  search/  integrations/
+│   │   ├── api/                  # DRF-інфраструктура: версії, помилки, пагінація, idempotency
+│   │   └── ops/                  # health, метрики, статуси задач і бекапів
+│   ├── core/                     # Business Core — універсальні бізнес-сутності
+│   │   ├── parties/  catalog/  orders/  bookings/
+│   │   ├── payments/  finance/  staff/
+│   ├── modules/                  # функціональні та capability-модулі
+│   │   ├── websites/  accounting/  workflows/  workflow_engine/  ai/
+│   │   ├── analytics/  support/  inventory/  storefront/  promotions/
+│   │   ├── reviews/  tasks/  programs/  fulfillment/
+│   ├── industries/               # галузеві модулі
+│   │   ├── restaurant/  retail/  manufacturing/  services/  hospitality/
+│   │   ├── education/  events/  construction/  logistics/  tourism/
+│   │   └── beauty/  auto_service/
+│   └── interfaces/               # тонкі UI-шари без бізнес-логіки
+│       ├── dashboard/            # каркас Business Dashboard, навігація з реєстру
+│       ├── superadmin/           # Super Admin
+│       └── public_site/          # маршрутизація за Host, рендер опублікованих сайтів
+├── frontend/                     # Tailwind-конфіг, дизайн-токени, Alpine-компоненти, редактори
+├── tests/                        # наскрізні: isolation-матриця, Playwright, контракти подій
+├── docs/                         # ADR (архітектурні рішення), цей документ, runbooks
+└── docker/                       # Dockerfile, compose для dev
+Однакова внутрішня структура кожного застосунку:
+<app>/
+├── manifest.py      # ModuleManifest: slug, версія, залежності, дозволи, події, налаштування
+├── models/          # моделі (лише цього застосунку)
+├── services/        # бізнес-операції; єдине місце зміни стану
+├── selectors/       # читання даних (tenant-scoped запити)
+├── public.py        # ПУБЛІЧНИЙ інтерфейс для інших модулів (функції + DTO)
+├── events.py        # схеми подій, які модуль публікує
+├── handlers.py      # підписки на чужі події
+├── policies.py      # object-level правила доступу
+├── api/             # DRF serializers, views, urls (v1)
+├── views/ templates/ # сторінки Dashboard
+├── tasks.py         # Celery-задачі (через TenantTask)
+├── migrations/
+└── tests/
+Правило імпортів, яке перевіряється в CI: інший модуль може імпортувати лише public.py та events.py чужого застосунку. Моделі, сервіси й селектори — приватні. Перевірка — import-linter (dev-залежність, потребує погодження) або власний pytest-тест, що аналізує імпорти.
+3. Застосунки та їхня відповідальність
+26 підсистем Core зведено до 16 застосунків Platform Kernel і 7 застосунків Business Core. Підсистеми об'єднано там, де вони змінюються разом (наприклад, Business + Membership), і розділено там, де ТЗ вимагає різних механізмів (Payment / Finance / Accounting; Audit / Activity — одна апка, але дві незалежні моделі й політики).
+Platform Kernel (ubp/platform/)
+Застосунок
+Підсистеми ТЗ
+Відповідальність
+kernel
+—
+Абстрактні базові моделі (BaseModel, TenantModel), Money, StateMachine, TenantContext, нумерація документів, базові винятки. Без власних бізнес-таблиць
+identity
+Identity & Authentication, User Profiles
+Користувач, вхід, сесії, відновлення пароля, підтвердження email, 2FA, історія входів, профіль
+businesses
+Business Management, Multi-tenancy, Business Membership
+Бізнес, локації, юридичний профіль, членство, запрошення, tenant-мідлвар
+access
+Roles & Permissions
+Реєстр дозволів, ролі (системні й власні), призначення ролей, AccessService, політики об'єктів
+modules
+Module Registry Integration
+Реєстр маніфестів, активація/деактивація модулів для бізнесу, перевірка сумісності
+configuration
+Configuration Management, Feature Flags
+Типізовані налаштування з ієрархією, фіче-прапорці, шифроване сховище секретів. Три окремі моделі й сервіси
+entitlements
+Subscription & Entitlement Integration
+EntitlementService: що доступно бізнесу за тарифом, ліміти, лічильники використання
+billing
+SaaS Subscription & Billing
+Тарифи, ціни, підписки, trial, платежі платформі, промокоди, Complimentary Access
+events
+Event Bus, Transactional Outbox
+Реєстр типів подій, outbox, релей, журнал обробки споживачами
+audit
+Audit Log, Activity Log
+Два незалежні журнали з різними моделями, правами й строками зберігання
+files
+Documents & File Storage
+Файли, версії, документи, прив'язки до об'єктів, підписані URL, перевірка файлів
+notifications
+Notifications
+Шаблони, канали (реєстр), налаштування одержувачів, доставка з повторами
+localization
+Localization
+Мови, валюти, формати, мови бізнесу, база для перекладу контенту, черга затвердження перекладів
+search
+Search
+Єдиний індекс на PostgreSQL FTS + pg_trgm, реєстр провайдерів індексації від модулів
+integrations
+Integration Registry
+Реєстр типів інтеграцій, підключення бізнесу, вхідні/вихідні webhooks, журнал синхронізації
+api
+API Infrastructure
+Версії, стандарт помилок, пагінація, фільтри, throttling, IdempotencyKey, API-ключі
+ops
+System Monitoring
+Health-checks, метрики, статуси черг, бекапів, задач
+Business Core (ubp/core/)
+Застосунок
+Підсистеми ТЗ
+Відповідальність
+parties
+Customer & Counterparty Core (Universal CRM)
+Клієнти, контрагенти, контакти, адреси, теги, групи, взаємодії, ліди
+catalog
+Universal Catalog
+Позиції (товари/послуги), категорії, варіанти, ціни, атрибути, реєстр розширень
+orders
+Orders Core
+Замовлення, позиції зі знімком цін, типи замовлень і їхні state machines, історія
+bookings
+Bookings Core
+Ресурси, бронювання, доступність, типи бронювань з власними політиками
+payments
+Payments Core
+Платежі клієнтів бізнесу, спроби, повернення, адаптери провайдерів, webhooks
+finance
+Financial Transactions
+Фінансові рахунки (каса, банк), рух коштів, статті доходів/витрат, рахунки-фактури клієнтам
+staff
+(працівники)
+Працівники як бізнес-сутність (можуть не мати акаунта), посади, графіки. Опційний зв'язок із Membership
+Функціональні та capability-модулі (ubp/modules/)
+Застосунок
+Відповідальність
+websites
+Сайти, сторінки, версії, блоки, теми, шаблони, домени, SEO, публікація, редактор
+accounting
+План рахунків, журнал проводок, періоди, податки, зарплата, звіти
+workflows
+Визначення автоматизацій, версії, шаблони, реєстр тригерів і дій, редактор
+workflow_engine
+Виконання: запуски, кроки, таймери, повтори, ліміти
+ai
+AI Orchestrator, провайдери, AI-завдання, пропозиції, облік використання
+analytics
+Агрегати показників бізнесу й платформи, реєстр метрик від модулів
+support
+Звернення, база знань, оголошення платформи
+inventory
+Склади, залишки, рух товарів і матеріалів (спільний для Retail, Restaurant, Manufacturing)
+storefront
+Кошик і checkout на публічному сайті
+promotions
+Знижки й промокоди бізнесу для його клієнтів (не плутати з промокодами платформи в billing)
+reviews
+Відгуки клієнтів, модерація
+tasks
+Завдання працівникам (потрібні для дії Workflow «створити завдання»)
+programs
+Спільні сутності програм і заходів: сесії, учасники, реєстрації, сертифікати (для Education і Events)
+fulfillment
+Доставка, самовивіз, зони доставки, служби доставки
+Правила залежностей:
+• industries/* → можуть залежати від modules/*, core/*, platform/*. Галузі не імпортують одна одну.
+• modules/* → core/*, platform/* і інші modules/* лише за явно задекларованими залежностями в manifest.py (без циклів).
+• core/* → platform/* та інші core/* через public.py (наприклад, orders → catalog, parties).
+• platform/* не імпортує нічого зверху. Знання про верхні шари надходить лише через реєстри (маніфести, типи подій, дозволи, блоки, тригери).
+• ForeignKey між шарами дозволені лише зверху вниз (наприклад, restaurant.DishProfile → catalog.CatalogItem). Знизу вгору — лише поліморфні посилання (object_type, object_id) без FK.
+• Обгрунтування: так деактивація або відсутність галузевого модуля ніколи не ламає Core, а нова галузь не потребує змін у Core.
+4. Core: підсистеми
+Кожна підсистема описана за однією схемою. Позначення: М — моделі, С — сервіси, API — ендпоінти v1, З — залежності, П — дозволи, Под — події, Т — ключові тести. Усі tenant-моделі успадковують TenantModel (id UUIDv7, business_id, created_at, updated_at, version для оптимістичного блокування).
+4.1 Identity & Authentication (identity)
+Точка входу людини в платформу; акаунт не прив'язаний до бізнесу.
+• М: User (email унікальний без урахування регістру, статус, is_platform_staff), EmailVerification, PasswordResetToken (хеш), UserSession (пристрій, IP, остання активність), LoginAttempt, MfaDevice (TOTP, коди відновлення), SocialIdentity (резерв під OAuth).
+• С: register, authenticate (з throttling і блокуванням), verify_email, request/complete_password_reset, change_password (інвалідація інших сесій), revoke_session, detect_suspicious_login (нова країна/пристрій).
+• API: /auth/register|login|logout|password/*|email/verify, /me/sessions.
+• З: kernel, notifications (через події), audit.
+• П: лише власник акаунта; Super Admin — блокування акаунта з причиною.
+• Под: identity.user_registered.v1, identity.login_succeeded.v1, identity.suspicious_login.v1, identity.password_changed.v1.
+• Т: блокування після N спроб, одноразовість токенів, відсутність user enumeration, інвалідація сесій.
+4.2 User Profiles (identity)
+Особисті дані та налаштування людини, спільні для всіх її бізнесів.
+• М: UserProfile 1:1 (ім'я, прізвище, телефон, аватар → files, ui_language, timezone, theme), NotificationPreference.
+• С: update_profile, set_preferences. API: /me, /me/preferences. З: files, localization. П: власник. Под: identity.profile_updated.v1. Т: профіль не видимий іншим бізнесам понад ім'я/email для спільної команди.
+4.3 Business Management (businesses)
+Коренева tenant-сутність; все інше належить бізнесу.
+• М: Business (name, унікальний slug, industry → Industry, status: active/suspended/archived, timezone, base_currency, primary_language), Industry (довідник платформи), BusinessLocation (адреса, координати, графік), BusinessLegalProfile (тип: ФОП/ТОВ/інше, ЄДРПОУ/РНОКПП, податкова система, IBAN), BusinessLanguage.
+• С: create_business (в одній транзакції: бізнес + Owner-членство + системні ролі + trial + базові модулі галузі), update_business, archive_business, transfer_ownership.
+• API: /businesses, /businesses/{id}, /businesses/{id}/locations.
+• З: access, modules, entitlements, files. П: business.settings.view|edit, business.ownership.transfer (лише Owner).
+• Под: businesses.business_created.v1, business_updated.v1, business_archived.v1.
+• Т: атомарність створення, унікальність slug, завжди рівно один Owner.
+4.4 Multi-tenancy (businesses + kernel)
+Гарантує, що кожен запит, задача й запит до БД має визначений сервером бізнес-контекст. Детально — розділ 6.
+• М: без власних таблиць; TenantModel, TenantManager, TenantContext (contextvar), RLS-політики у міграціях.
+• С: TenantMiddleware, tenant_context(business), TenantTask. Т: автоматична isolation-матриця (розділ 21).
+4.5 Business Membership (businesses)
+Зв'язок «людина ↔ бізнес» з життєвим циклом; саме він дозволяє різні ролі в різних бізнесах.
+• М: Membership (user, business, status: invited/active/suspended/ended, started_at, ends_at; unique(user, business)), Invitation (email, хеш токена, ролі, expires_at, статус: pending/accepted/declined/revoked/expired), MembershipChange (історія).
+• С: invite, accept, decline, revoke_invitation, change_roles, suspend, remove_member (не можна видалити останнього Owner), expire_memberships (Celery beat).
+• API: /members, /invitations, /invitations/{token}/accept|decline.
+• З: identity, access, entitlements (ліміт працівників). П: members.view|invite|manage.
+• Под: employee_invited.v1, member_joined.v1, member_role_changed.v1, member_removed.v1 (усі також у Audit Log).
+• Т: запрошення на інший email не приймається; видалений член миттєво втрачає доступ (кеш прав інвалідований).
+4.6 Roles & Permissions (access)
+Централізована відповідь на питання «чи може цей член зробити це з цим об'єктом». Детально — розділ 7.
+• М: PermissionDefinition (синхронізується з маніфестів), Role (business, name, system_key або null для власних), RolePermission (role, code, scope: all/own/assigned), MembershipRole.
+• С: AccessService.check(actor, perm, obj=None), list_effective_permissions, create_role, clone_role, update_role. API: /roles, /permissions (дерево за модулями).
+• З: modules, entitlements, configuration (flags). П: roles.manage. Под: access.role_changed.v1. Т: кожний ендпоінт задекларував дозвіл (тест сканує роутер), Owner не можна позбавити roles.manage.
+4.7 Customer & Counterparty Core (parties)
+Єдиний довідник усіх зовнішніх осіб і організацій бізнесу (клієнти, постачальники, партнери); дублікатів у модулях немає.
+• М: Party (kind: person/organization, display_name, roles[]: customer/supplier/partner/lead, status, source, код ЄДРПОУ для організацій), ContactPoint (тип, значення, нормалізоване значення, primary, згода на маркетинг), Address, Tag/PartyTag, PartyGroup, Interaction (тип, автор, текст, поліморфне посилання на замовлення/бронювання), PartyExtension — реєстр 1:1 розширень від галузей (наприклад, hospitality.GuestProfile).
+• С: create_party, find_or_create_by_contact (дедуплікація за нормалізованим телефоном/email), merge_parties, log_interaction, timeline(party) (збирає події з модулів через реєстр провайдерів).
+• API: /parties, /parties/{id}/timeline|interactions|merge, /tags, /party-groups.
+• З: files, search, localization. П: parties.view|create|edit|delete|export|merge; scope assigned для Sales Manager.
+• Под: customer_created.v1, party_updated.v1, parties_merged.v1.
+• Т: дедуплікація, злиття переносить посилання, експорт лише свого бізнесу.
+4.8 Universal Catalog (catalog)
+Спільне ядро для всього, що бізнес продає: товари, послуги, страви, курси, номери, квитки.
+• М: CatalogItem (item_type — зареєстрований ключ, наприклад product, service, restaurant.dish; name, description, sku, status: draft/active/archived, visibility, category, attributes JSONB за схемою), Category (дерево), ItemVariant (sku, опції), OptionGroup/OptionValue, Price (variant, сума Decimal, валюта, price_list, valid_from/valid_to), PriceList, ItemMedia, AttributeDefinition (бізнес або галузь, тип, одиниця), ItemTypeDefinition (реєстр типів від модулів).
+• С: create_item, update_item (валідація атрибутів за схемою типу), set_price (нова ціна = новий запис, стара закривається), get_current_price(variant, at), archive_item.
+• API: /catalog/items, /catalog/categories, /catalog/items/{id}/variants|prices|media.
+• З: files, localization, search. П: catalog.view|create|edit|delete|publish|prices.edit.
+• Под: catalog.item_created.v1, item_updated.v1, price_changed.v1, item_archived.v1.
+• Т: історія цін не перезаписується, атрибути невалідного типу відхиляються, галузеве розширення не ламає базовий CRUD.
+Чому гібрид. Широка таблиця з десятками nullable-полів заборонена ТЗ. Чистий EAV повільний і без типізації. Multi-table inheritance дає JOIN на кожне читання. Тому: спільні поля — стовпці; галузева логіка, що бере участь у запитах і зв'язках, — 1:1 таблиця модуля (restaurant.DishProfile: алергени, гострота, вихід); довільні характеристики без логіки — типізований JSONB із схемою та GIN-індексом.
+4.9 Orders Core (orders)
+Універсальне замовлення зі знімком цін і керованим станом; галузі додають типи та правила переходів.
+• М: Order (number з послідовності бізнесу, order_type, party, status, currency, subtotal/discount_total/tax_total/total — Decimal, fulfillment_method, payment_status — похідний, channel: site/dashboard/api/pos, placed_at), OrderItem (посилання на variant + ЗНІМОК: назва, sku, ціна за одиницю, податкова ставка, знижка, кількість Decimal; модифікатори), OrderAdjustment (знижка/націнка/доставка з причиною), OrderStatusChange (from, to, actor, reason, at), OrderTypeDefinition (реєстр: ключ, state machine, дозволені item_types).
+• С: create_order (ідемпотентно), PricingService.calculate (чиста функція), transition(order, to, actor) через state machine типу, cancel, recalculate (лише у стані draft).
+• API: /orders, /orders/{id}/transitions (POST з If-Match), /orders/{id}/history.
+• З: catalog, parties, promotions (через реєстр правил знижок), kernel.numbering. П: orders.view|create|edit|transition|cancel|export.
+• Под: order_created.v1, order_status_changed.v1, order_paid.v1 (після події від payments), order_canceled.v1.
+• Т: заборонені переходи відхиляються, зміна ціни в каталозі не змінює існуючі замовлення, подвійний POST з тим самим Idempotency-Key = одне замовлення, округлення.
+4.10 Bookings Core (bookings)
+Спільна інфраструктура часу й ресурсів; правила доступності для столика, номера, місця на курсі й майстра — у політиках галузей.
+• М: Resource (resource_type з реєстру, name, capacity, location, is_exclusive), AvailabilityRule (графік роботи, винятки), Booking (booking_type, party, period tstzrange, status, party_size, notes, поліморфне посилання на замовлення), BookingAllocation (booking, resource, period, quantity), BookingStatusChange, BookingTypeDefinition (реєстр: ключ, state machine, клас BookingPolicy).
+• С: search_availability(type, params) → делегує політиці типу; hold (тимчасове утримання з TTL), confirm, reschedule, cancel, mark_no_show.
+• Захист від подвійного бронювання: PostgreSQL exclusion constraint EXCLUDE USING gist (resource_id WITH =, period WITH &&) WHERE (is_active AND is_exclusive) (розширення btree_gist); для ресурсів із capacity — SELECT … FOR UPDATE на ресурсі та підрахунок у транзакції.
+• API: /bookings, /bookings/availability, /resources, публічний /public/{site}/availability.
+• З: parties, staff, orders (опційно). П: bookings.view|create|edit|cancel, resources.manage.
+• Под: booking_created.v1, booking_confirmed.v1, booking_canceled.v1, booking_starts_soon.v1 (планувальник).
+• Т: конкурентні бронювання одного слоту (два потоки → один успіх), часові пояси та перехід на літній час.
+4.11 Payments Core (payments)
+Факт платіжної операції клієнта бізнесу та її життєвий цикл у провайдера. Не рух коштів і не проводка.
+• М: PaymentMethodConfig (бізнес, провайдер, секрети → SecretStore, активність), Payment (amount, currency, status: pending/authorized/succeeded/failed/canceled/partially_refunded/refunded, method, provider_payment_id, поліморфне посилання на замовлення/рахунок, idempotency_key), PaymentAttempt, Refund (amount, status, reason), ProviderWebhookEvent (сирий payload, підпис перевірено, оброблено).
+• С: initiate_payment, record_offline_payment (готівка), handle_webhook (перевірка підпису → серверний запит статусу в провайдера → перехід), refund (сума повернень ≤ сплаченого), PaymentProviderAdapter (інтерфейс).
+• API: /payments, /payments/{id}/refunds, /webhooks/payments/{provider}/{config_id}.
+• З: configuration (секрети), integrations. П: payments.view|record|refund (рефанд — лише Owner/Admin/Accountant за замовчуванням).
+• Под: payment_succeeded.v1, payment_failed.v1, refund_succeeded.v1.
+• Т: повторний webhook не створює другий перехід, підроблений підпис відхиляється, часткова оплата, надмірне повернення відхиляється. Дані карток ніколи не потрапляють на сервер (хостовані форми провайдера).
+4.12 Financial Transactions (finance)
+Оперативний облік грошей бізнесу: де гроші лежать і як рухаються. Бухгалтерських правил тут немає.
+• М: FinancialAccount (тип: cash/bank/card_acquiring/e_wallet, валюта, IBAN), MoneyTransaction (direction: in/out/transfer, amount, currency, дата, account, counter_account для переказу, party, category, payment → nullable, document → files, status: planned/posted/voided), TransactionCategory (дохід/витрата, дерево), Invoice + InvoiceLine (рахунок клієнту або від постачальника; due_date; статус), Expense (витрата з чеком, статус затвердження).
+• С: record_transaction, void_transaction (анулювання замість видалення), account_balance(account, at), issue_invoice, mark_invoice_paid, обробник payment_succeeded → створює MoneyTransaction.
+• API: /finance/accounts, /finance/transactions, /finance/invoices, /finance/expenses.
+• З: payments (події), parties, files. П: finance.view|record|void|invoices.manage|expenses.approve.
+• Под: money_received.v1, money_spent.v1, invoice_issued.v1, invoice_due.v1 (планувальник), expense_created.v1.
+• Т: видалення заборонене, баланс = сума posted-транзакцій, валюта транзакції збігається з валютою рахунку або має курс.
+4.13 Documents & File Storage (files)
+Єдине захищене сховище файлів бізнесу. Детально — розділ 12.
+• М: StoredFile (ключ у сховищі, розмір, sha256, визначений MIME, статус сканування, visibility: private/public_site), Document (назва, тип, retention_class), DocumentVersion, Attachment (поліморфна прив'язка до об'єкта).
+• С: create_upload (presigned URL), finalize_upload (перевірки), get_download_url (перевірка прав на об'єкт-власника), add_version, purge_expired.
+• API: /files/uploads, /files/{id}/download, /documents. З: entitlements (квота сховища). П: визначається об'єктом, до якого прив'язано файл, + documents.view|manage.
+• Под: file_uploaded.v1, file_rejected.v1. Т: підміна розширення, перевищення розміру, доступ до чужого файлу через підміну id.
+4.14 Notifications (notifications)
+Єдиний механізм доставки повідомлень працівникам, власникам і клієнтам; новий канал = новий адаптер.
+• М: NotificationTemplate (ключ, канал, мова, тема/тіло у Django-шаблоні в пісочниці; рівні platform → business override), Notification (одержувач: user або party, тип, дані, read_at), Delivery (канал, статус, спроби, provider_message_id), ChannelConfig (бізнес: власний відправник email тощо), NotificationRule (подія → шаблон → аудиторія, вмикається бізнесом).
+• С: notify(recipients, template_key, context), ChannelAdapter (in_app, email; далі sms, push, telegram), deliver (Celery, retry з backoff), фільтр за преференціями і правами (працівник без finance.view не отримає фінансовий алерт).
+• API: /notifications (стрічка, позначити прочитаним), /notification-rules. З: events, access, localization. П: notifications.rules.manage.
+• Под: notification_delivered.v1, notification_failed.v1. Т: дублі подій не дають дублів листів, шаблон не може викликати довільний код.
+4.15 Event Bus (events)
+Типізовані події між модулями з гарантією доставки. Детально — розділ 11.
+• М: EventTypeDefinition (реєстр: ім'я, версія, JSON Schema), OutboxEvent, ConsumerReceipt (consumer, event_id — унікальна пара), DeadLetter.
+• С: publish(event) (лише всередині transaction.atomic), subscribe(event_type, handler), relay_outbox, replay(event_id) (Super Admin).
+• П: перегляд журналу — лише платформа. Т: контрактні тести схем, відкат транзакції = немає події, повторна доставка не дублює обробку.
+4.16 Audit Log (audit)
+Незмінний журнал критичних дій для розслідувань і відповідальності.
+• М: AuditEntry (business nullable для платформених дій, actor, actor_type: user/platform_staff/system/workflow/ai, impersonated_by, action, target_type/target_id, changes з маскуванням секретів, ip, user_agent, correlation_id, prev_hash/hash — ланцюжок для виявлення підробки).
+• С: audit.record(...) викликається сервісами в тій самій транзакції; список критичних дій — реєстр у маніфестах. Таблиця лише для INSERT: роль БД застосунку не має UPDATE/DELETE.
+• API: /audit (фільтри, експорт). П: audit.view (Owner, Admin). Т: паролі, токени й реквізити не потрапляють у changes; запис неможливо змінити.
+4.17 Activity Log (audit)
+Легка стрічка звичайної роботи команди для інтерфейсу.
+• М: ActivityEntry (business, actor, verb, object_type/object_id, короткий опис, at). Генерується асинхронно з подій; строк зберігання коротший (пропозиція: 12 місяців), партиціонування за місяцями.
+• Відмінність від Audit: Audit — синхронний, незмінний, повний, довго зберігається; Activity — асинхронний, для зручності, може втрачатися без наслідків.
+• API: /activity. П: фільтрується за правами на відповідні об'єкти.
+4.18 Integration Registry (integrations)
+Каталог доступних інтеграцій та їхніх підключень до бізнесів.
+• М: IntegrationDefinition (реєстр у коді: slug, категорія, схема конфігурації, схема секретів, потрібний entitlement), BusinessIntegration (status: pending/active/error/disabled, config, last_sync_at), IntegrationSecret → SecretStore, SyncRun/IntegrationLog, OutgoingWebhook (url, події, HMAC-секрет), IncomingWebhookEndpoint (токен у URL + підпис).
+• С: connect, test_connection, disable, IntegrationAdapter (інтерфейс), доставка вихідних webhooks з retry та SSRF-захистом.
+• API: /integrations, /integrations/{id}/test|logs, /webhooks/in/{token}. П: integrations.view|manage. Под: integration_connected.v1, integration_failed.v1. Т: секрети не повертаються API, webhook на внутрішній IP заблоковано.
+4.19–4.20 Feature Flags і Configuration Management (configuration)
+Два різні механізми в одному застосунку з окремими моделями. Детально — розділ 8.
+• М: FeatureFlag, FeatureFlagOverride; ConfigDefinition (реєстр в коді), ConfigValue (scope + scope_id), ConfigChange; SecretRecord (зашифроване значення, версія ключа).
+• С: flags.is_enabled(key, business), config.get(key, context), config.set(...), secrets.put/get/rotate.
+• П: флаги — лише Super Admin; бізнес-конфігурації — settings.manage. Т: порядок пріоритетів, валідація типів, секрети не читаються через звичайний config.
+4.21 Localization (localization) — розділ 18.
+4.22 Search (search)
+Один пошук по всіх сутностях бізнесу з урахуванням прав.
+• М: SearchDocument (business, object_type, object_id, title, body, tsv tsvector, language, required_permission, опційно owner_member_id для scope own). Індекси GIN на tsv і trigram на title.
+• С: index(obj) (з подій *_created/updated), search(actor, q, types) → фільтр за business + дозволами actor, reindex_business. Модулі реєструють SearchProvider.
+• API: /search?q=. Т: результати іншого бізнесу та недозволених типів не повертаються. Альтернатива (OpenSearch/Meilisearch) — лише при доведеній потребі, інтерфейс це дозволяє.
+4.23 API Infrastructure (api) — розділ 10.
+4.24 Subscription & Entitlement Integration (entitlements)
+Єдина відповідь «що дозволяє підписка»; модулі не знають про тарифи.
+• М: EntitlementDefinition (реєстр: ключ, тип boolean/limit/metered, одиниця, період скидання), BusinessEntitlementSnapshot (обчислений набір для бізнесу), EntitlementOverride (Super Admin), UsageCounter (business, key, period, value).
+• С: has(business, key), limit(business, key), check_and_consume(business, key, n) (атомарно), recompute(business) на події billing.*.
+• Под: entitlement_limit_reached.v1. Т: вичерпання ліміту під конкуренцією, пріоритет Complimentary.
+4.25 Module Registry Integration (modules) — розділ 8.
+4.26 System Monitoring (ops)
+• М: JobRun (тип періодичної задачі, статус, тривалість), BackupRecord, HealthCheckResult.
+• С: /healthz (liveness), /readyz (БД, Redis, брокер), метрики у форматі Prometheus (запити, помилки, довжина черг, вік найстарішої outbox-події, AI-токени, помилки інтеграцій, зайняте сховище), алерти. Вибір стеку моніторингу — питання до власника.
+4.27 Staff (staff)
+Працівник як бізнес-сутність, незалежно від того, чи він входить у систему (кухар, майстер, викладач).
+• М: StaffMember (ім'я, посада, статус, membership nullable, дата прийняття/звільнення, публічний профіль для сайту), Position, WorkSchedule/Shift, StaffSkill (зв'язок з послугами каталогу). Ресурс бронювання типу staff посилається на StaffMember.
+• П: staff.view|manage; зарплатні дані — тільки в accounting з payroll.*. Под: staff_member_created.v1.
+5. ERD: основні моделі та зв'язки
+ERD розбито на п'ять доменів, щоб кожна діаграма читалася. У всіх tenant-таблицях є business_id (на діаграмах показано лише там, де це важливо для зв'язку). Mermaid-код можна вставити прямо в репозиторій (docs/erd/*.md).
+5.1 Identity, бізнеси, доступ, модулі
+erDiagram
+    USER ||--|| USER_PROFILE : has
+    USER ||--o{ USER_SESSION : opens
+    USER ||--o{ MEMBERSHIP : "is member"
+    BUSINESS ||--o{ MEMBERSHIP : employs
+    BUSINESS }o--|| INDUSTRY : "belongs to"
+    BUSINESS ||--o{ BUSINESS_LOCATION : has
+    BUSINESS ||--o| BUSINESS_LEGAL_PROFILE : has
+    BUSINESS ||--o{ INVITATION : sends
+    BUSINESS ||--o{ ROLE : defines
+    ROLE ||--o{ ROLE_PERMISSION : grants
+    PERMISSION_DEFINITION ||--o{ ROLE_PERMISSION : "referenced by"
+    MEMBERSHIP ||--o{ MEMBERSHIP_ROLE : holds
+    ROLE ||--o{ MEMBERSHIP_ROLE : "assigned via"
+    MODULE_DEFINITION ||--o{ BUSINESS_MODULE : "activated as"
+    BUSINESS ||--o{ BUSINESS_MODULE : activates
+    BUSINESS ||--|| SUBSCRIPTION : has
+    USER {
+        uuid id PK
+        citext email UK
+        string status
+        bool is_platform_staff
+    }
+    BUSINESS {
+        uuid id PK
+        string slug UK
+        string status
+        string timezone
+        char3 base_currency
+        string primary_language
+    }
+    MEMBERSHIP {
+        uuid id PK
+        uuid user_id FK
+        uuid business_id FK
+        string status
+        timestamptz started_at
+        timestamptz ends_at
+    }
+    ROLE {
+        uuid id PK
+        uuid business_id FK
+        string system_key
+        string name
+    }
+    ROLE_PERMISSION {
+        uuid role_id FK
+        string permission_code
+        string scope
+    }
+    BUSINESS_MODULE {
+        uuid business_id FK
+        string module_slug
+        string status
+        string installed_version
+        timestamptz activated_at
+        timestamptz deactivated_at
+    }
+5.2 Комерція: CRM, каталог, замовлення, бронювання
+erDiagram
+    PARTY ||--o{ CONTACT_POINT : has
+    PARTY ||--o{ ADDRESS : has
+    PARTY ||--o{ INTERACTION : logs
+    PARTY ||--o{ ORDER : places
+    PARTY ||--o{ BOOKING : makes
+    CATEGORY ||--o{ CATALOG_ITEM : groups
+    CATALOG_ITEM ||--o{ ITEM_VARIANT : has
+    ITEM_VARIANT ||--o{ PRICE : "priced by"
+    PRICE_LIST ||--o{ PRICE : contains
+    CATALOG_ITEM ||--o| DISH_PROFILE : "extended by (restaurant)"
+    ORDER ||--|{ ORDER_ITEM : contains
+    ITEM_VARIANT ||--o{ ORDER_ITEM : "snapshotted in"
+    ORDER ||--o{ ORDER_ADJUSTMENT : has
+    ORDER ||--o{ ORDER_STATUS_CHANGE : history
+    BOOKING ||--|{ BOOKING_ALLOCATION : reserves
+    RESOURCE ||--o{ BOOKING_ALLOCATION : "allocated in"
+    RESOURCE ||--o{ AVAILABILITY_RULE : has
+    STAFF_MEMBER ||--o| RESOURCE : "bookable as"
+    CATALOG_ITEM {
+        uuid id PK
+        uuid business_id FK
+        string item_type
+        string sku
+        string status
+        jsonb attributes
+    }
+    PRICE {
+        uuid id PK
+        uuid variant_id FK
+        decimal amount
+        char3 currency
+        timestamptz valid_from
+        timestamptz valid_to
+    }
+    ORDER {
+        uuid id PK
+        uuid business_id FK
+        string number UK
+        string order_type
+        string status
+        decimal total
+        char3 currency
+        int version
+    }
+    ORDER_ITEM {
+        uuid id PK
+        uuid order_id FK
+        uuid variant_id FK
+        string name_snapshot
+        decimal unit_price
+        decimal quantity
+        decimal tax_rate
+        decimal line_total
+    }
+    BOOKING {
+        uuid id PK
+        string booking_type
+        tstzrange period
+        string status
+    }
+    BOOKING_ALLOCATION {
+        uuid booking_id FK
+        uuid resource_id FK
+        tstzrange period
+        bool is_active
+    }
+5.3 Гроші: платіж → рух коштів → проводка
+erDiagram
+    ORDER ||--o{ PAYMENT : "paid by"
+    INVOICE ||--o{ PAYMENT : "paid by"
+    PAYMENT ||--o{ PAYMENT_ATTEMPT : tries
+    PAYMENT ||--o{ REFUND : "refunded by"
+    PAYMENT ||--o| MONEY_TRANSACTION : "results in"
+    FINANCIAL_ACCOUNT ||--o{ MONEY_TRANSACTION : records
+    TRANSACTION_CATEGORY ||--o{ MONEY_TRANSACTION : classifies
+    MONEY_TRANSACTION ||--o| JOURNAL_ENTRY : "posted as"
+    JOURNAL_ENTRY ||--|{ JOURNAL_LINE : "balanced lines"
+    LEDGER_ACCOUNT ||--o{ JOURNAL_LINE : "debited or credited"
+    CHART_OF_ACCOUNTS ||--|{ LEDGER_ACCOUNT : contains
+    ACCOUNTING_PERIOD ||--o{ JOURNAL_ENTRY : contains
+    POSTING_RULE ||--o{ JOURNAL_ENTRY : generates
+    PAYMENT {
+        uuid id PK
+        decimal amount
+        char3 currency
+        string status
+        string provider_payment_id UK
+        string idempotency_key UK
+    }
+    MONEY_TRANSACTION {
+        uuid id PK
+        string direction
+        decimal amount
+        date booked_on
+        string status
+    }
+    JOURNAL_ENTRY {
+        uuid id PK
+        string number
+        date entry_date
+        string source_type
+        uuid source_id
+        uuid reverses_id
+    }
+    JOURNAL_LINE {
+        uuid entry_id FK
+        uuid account_id FK
+        decimal debit
+        decimal credit
+    }
+Зв'язки між трьома рівнями — не FK між застосунками, а посилання (source_type, source_id) + події. Тому бізнес без модуля Accounting має платежі й рух коштів, а увімкнення Accounting дозволяє заднім числом згенерувати проводки за правилами.
+5.4 Сайти
+erDiagram
+    BUSINESS ||--o{ SITE : owns
+    SITE ||--o{ PAGE : contains
+    SITE ||--o{ DOMAIN : "served on"
+    SITE }o--|| THEME : uses
+    SITE ||--o{ NAVIGATION_MENU : has
+    PAGE ||--o{ PAGE_REVISION : "versioned by"
+    PAGE ||--o| PAGE_REVISION : "published revision"
+    PAGE_REVISION ||--o{ PAGE_TEXT_TRANSLATION : "translated by"
+    SITE_TEMPLATE ||--o{ SITE : "instantiated as"
+    BLOCK_TYPE ||--o{ BLOCK_SCHEMA_VERSION : versions
+    PAGE_REVISION {
+        uuid id PK
+        uuid page_id FK
+        int number
+        jsonb document
+        string schema_version
+        string kind
+        uuid author_id
+    }
+    DOMAIN {
+        uuid id PK
+        string hostname UK
+        string verification_status
+        string tls_status
+    }
+5.5 Workflow, AI, Billing
+erDiagram
+    WORKFLOW ||--|{ WORKFLOW_VERSION : versions
+    WORKFLOW_VERSION ||--o{ WORKFLOW_TRIGGER_BINDING : "listens via"
+    WORKFLOW_VERSION ||--o{ WORKFLOW_RUN : executes
+    WORKFLOW_RUN ||--|{ WORKFLOW_STEP_RUN : steps
+    WORKFLOW_RUN ||--o{ WORKFLOW_TIMER : waits
+    WORKFLOW_TEMPLATE ||--o{ WORKFLOW : "created from"
+    AI_TASK_DEFINITION ||--o{ AI_REQUEST : "invoked as"
+    AI_REQUEST ||--o| AI_SUGGESTION : produces
+    AI_PROVIDER_CONFIG ||--o{ AI_REQUEST : serves
+    PLAN ||--|{ PLAN_VERSION : versions
+    PLAN_VERSION ||--|{ PLAN_PRICE : prices
+    PLAN_VERSION ||--o{ PLAN_ENTITLEMENT : grants
+    SUBSCRIPTION }o--|| PLAN_VERSION : "locked to"
+    SUBSCRIPTION ||--o{ PLATFORM_INVOICE : bills
+    PLATFORM_INVOICE ||--o{ PLATFORM_PAYMENT : "paid by"
+    ACCESS_CODE ||--o{ COMPLIMENTARY_GRANT : "redeemed as"
+    PROMO_CODE ||--o{ PROMO_REDEMPTION : "redeemed as"
+    SUBSCRIPTION ||--o{ COMPLIMENTARY_GRANT : "overridden by"
+    SUBSCRIPTION ||--o{ BILLING_EVENT : history
+Ключові інваріанти, закріплені в БД (не лише в коді):
+• UNIQUE(business_id, number) для замовлень, рахунків, проводок.
+• UNIQUE(user_id, business_id) для Membership; частковий UNIQUE(business_id) WHERE system_key='owner' неможливий для ролей, тому «рівно один Owner» перевіряється сервісом і тестом.
+• CHECK (debit >= 0 AND credit >= 0 AND (debit = 0) <> (credit = 0)) для рядків проводки; баланс проводки — deferred constraint trigger.
+• Exclusion constraint для ексклюзивних ресурсів бронювання.
+• Складені FK (business_id, id) на ключових зв'язках усередині tenant-даних (наприклад, order_item → order), щоб БД фізично не дозволила зв'язати запис з об'єктом іншого бізнесу.
+6. Multi-tenancy
+Обрано спільну БД і спільну схему з business_id у кожній tenant-таблиці та двома незалежними рівнями захисту. Це відповідає ТЗ і масштабується до десятків тисяч бізнесів без операційної складності.
+Варіант
+Переваги
+Недоліки
+Рішення
+Спільна схема + business_id + RLS
+Одна міграція для всіх, проста аналітика платформи, дешево
+Помилка в фільтрі = витік (закривається RLS)
+Обрано
+Схема PostgreSQL на бізнес (django-tenants)
+Сильна ізоляція
+Міграції × N схем, повільно вже на тисячах; складно з одним користувачем у кількох бізнесах
+Відхилено
+Окрема БД на бізнес
+Максимальна ізоляція
+Дорого і складно для SaaS за $20–$99
+Відхилено; можливий лише для Enterprise у майбутньому
+Як сервер визначає бізнес (ніколи не з тіла запиту):
+1.  Dashboard: business_slug у URL → пошук бізнесу → перевірка активного Membership поточного користувача. Немає членства → 404 (не 403, щоб не підтверджувати існування).
+2.  API: заголовок X-Business або сегмент URL /v1/b/{business_id}/… + та сама перевірка членства; API-ключ прив'язаний до одного бізнесу.
+3.  Публічний сайт: заголовок Host → Domain → Site → бізнес.
+4.  Celery-задача: business_id — обов'язковий аргумент TenantTask, контекст встановлюється до виконання тіла задачі.
+5.  Вхідний webhook: бізнес визначається за токеном ендпоінту, а не за вмістом payload.
+Рівень 1 — застосунок:
+• TenantContext у contextvars (безпечно для потоків і async). Менеджер TenantModel.objects автоматично додає WHERE business_id = <контекст>; якщо контексту немає — виняток TenantContextMissing, а не порожній чи повний результат.
+• Явний обхід лише через TenantModel.platform_objects у застосунках superadmin, ops, analytics (платформна агрегація). Використання деінде іншде ловить статична перевірка в CI.
+• При save() business_id встановлюється з контексту; спроба зберегти об'єкт іншого бізнесу → виняток.
+• DRF-серіалізатори не приймають business_id; усі PrimaryKeyRelatedField будують queryset через tenant-менеджер (підставити чужий party_id неможливо).
+Рівень 2 — PostgreSQL Row-Level Security (рекомендую з Phase 2):
+• На початку кожної транзакції застосунок виконує SET LOCAL app.business_id = '<uuid>'. Політика на таблиці: USING (business_id = current_setting('app.business_id')::uuid) і такий самий WITH CHECK.
+• Роль БД застосунку — не власник таблиць і без BYPASSRLS; міграції виконує окрема роль-власник. Платформні задачі використовують окрему роль з BYPASSRLS і окреме з'єднання.
+• Усі запити до tenant-даних виконуються в транзакції (ATOMIC_REQUESTS або обгортка в middleware), тому SET LOCAL сумісний з PgBouncer у transaction-режимі.
+• Ціна: кілька відсотків накладних витрат на простих політиках і дисципліна міграцій (кожна нова tenant-таблиця отримує політику; тест перевіряє, що таблиць без політики немає). Вигода: помилка в коді, raw SQL чи забутий фільтр не призведе до витоку.
+Інші канали витоку та їхній захист:
+Канал
+Захист
+Кеш
+Ключ завжди формує tenant_cache.key(...) з префіксом t:{business_id}:; прямий cache.get у бізнес-коді заборонений лінтером. Очищення бізнесу — через версію простору імен
+Фонові задачі
+TenantTask: без business_id задача не ставиться в чергу; контекст і RLS встановлюються до тіла; після — скидаються. Задача перевіряє, що бізнес не архівований
+Файли
+Ключі b/{business_id}/…, приватний бакет, короткі підписані URL після перевірки прав
+Пошук
+Індекс має business_id і RLS
+Експорт/імпорт
+Задача експорту = TenantTask з перевіркою прав ініціатора; імпорт ігнорує будь-які id із файлу та створює нові
+Події та Workflow
+Кожна подія несе business_id; споживач встановлює контекст саме з неї
+AI
+Контекст промпту збирається лише селекторами в tenant-контексті; жодного спільного кешу відповідей між бізнесами
+Логи
+business_id у кожному записі, PII маскується
+Перенесення даних бізнесу між середовищами (наприклад, відтворення бага на staging): логічний експорт одного бізнесу в архів (JSON за моделями + файли) з обов'язковою анонімізацією PII для не-prod середовищ; імпорт створює новий бізнес із новими id та картою відповідності. Це ж саме використовується для відновлення одного бізнесу з бекапу (розділ 22).
+7. Ролі й дозволи
+Модель — RBAC із дозволами, які реєструють модулі, плюс scope і object-level політики. Ролі належать бізнесу, тому один користувач має різні ролі в різних бізнесах.
+Дозвіл — рядок формату <модуль>.<ресурс>.<дія>, наприклад orders.order.transition, accounting.entry.post, websites.site.publish. Модуль декларує свої дозволи в manifest.py з локалізованою назвою, групою, прапорцем sensitive (фінанси, експорт, видалення) і переліком допустимих scope. Реєстр синхронізується під час деплою.
+Scope: all (усі об'єкти бізнесу), own (створені мною), assigned (призначені мені: клієнти менеджера, записи майстра), за потреби location (лише об'єкти певної філії).
+Системні ролі створюються з шаблонів платформи при створенні бізнесу та оновлюються при активації модулів (модуль у маніфесті каже, які його дозволи отримує кожна системна роль):
+Роль
+За замовчуванням
+Owner
+Усі дозволи, включно з підпискою, передачею власності та видаленням бізнесу. Не редагується
+Administrator
+Усе, крім підписки, передачі власності й видалення бізнесу
+Manager
+Операційна робота: замовлення, бронювання, клієнти, каталог, звіти без фінансів
+Employee
+Перегляд і дії зі scope assigned/own
+Accountant
+finance.*, accounting.*, payments.view, експорт фінансових звітів; без керування персоналом і сайтом
+Sales Manager
+CRM і замовлення зі scope assigned, ліди
+Website Editor
+websites.* крім доменів; публікація — опційно
+Custom Role
+Довільний набір дозволів із дерева; можна скопіювати системну як основу
+Єдина точка перевірки — AccessService.check(actor, permission, obj=None), який по черзі перевіряє:
+1.  Feature Flag функції увімкнений для бізнесу.
+2.  Модуль, що володіє дозволом, активний для бізнесу.
+3.  Entitlement тарифу дозволяє (для дій запису в стані expired — відмова, читання дозволене).
+4.  Членство активне і ролі містять дозвіл.
+5.  Якщо передано об'єкт — scope і policies.py модуля (наприклад, «проводку в закритому періоді змінювати не можна нікому»).
+Результат — Decision(allowed, reason_code); reason показується в UI («доступно в тарифі Business» vs «немає права»). Той самий сервіс викликають: DRF permission-клас (кожен view обов'язково декларує required_permission), декоратори Dashboard-в'ю, сервісний шар (друга перевірка для sensitive-дій), побудова навігації та Workflow/AI-дії (вони виконуються від імені автора/запускача з його правами).
+Кешування: ефективні дозволи члена кешуються в Redis з ключем t:{business}:perm:{membership}:{access_version}. Будь-яка зміна ролей, членства, модулів чи підписки інкрементує access_version бізнесу — централізована зміна дозволів діє миттєво.
+Super Admin — окрема система платформних ролей (platform_owner, support_agent, billing_admin, read_only_auditor) з власними дозволами platform.*. Доступ підтримки до даних бізнесу — лише через impersonation з обов'язковою причиною, обмеженням часу, банером і записом у Audit Log бізнесу (пропозиція: за замовчуванням — режим лише читання).
+Альтернативи: django-guardian (рядок на кожен об'єкт × користувач — не масштабується) та вбудовані Django Groups (глобальні, не прив'язані до бізнесу) відхилено. Власна невелика реалізація простіша за будь-яку бібліотеку і точно відповідає моделі бізнесу.
+8. Module Registry, Feature Flags, конфігурації, Entitlements
+Чотири механізми відповідають на чотири різні питання і не замінюють один одного.
+Механізм
+Питання
+Хто керує
+Приклад
+Feature Flag
+Чи ця функція взагалі випущена для цього бізнесу?
+Super Admin (розробка)
+Новий редактор для 5% бізнесів
+Активність модуля
+Чи бізнес увімкнув цей модуль?
+Власник бізнесу
+Restaurant увімкнено
+Entitlement
+Чи тариф дозволяє і в якій кількості?
+Super Admin (комерція)
+До 3 сайтів, 1000 запусків Workflow/міс
+Дозвіл
+Чи цей член команди може це зробити?
+Власник/адміністратор бізнесу
+Менеджер не бачить фінанси
+8.1 Module Registry
+Модуль — Django-застосунок із manifest.py. Усі модулі завжди в INSTALLED_APPS (міграції проходять для всіх), а «увімкненість» — це дані на рівні бізнесу. Динамічне додавання апок до INSTALLED_APPS відхилено: воно ламає міграції та не потрібне для моноліту.
+ModuleManifest (дані в коді, синхронізуються в таблицю ModuleDefinition під час деплою):
+• slug, локалізовані назва й опис, version (SemVer), kind: core/feature/capability/industry, industries (для яких галузей рекомендовано).
+• requires: залежності з діапазонами версій (catalog>=1.0,<2, bookings); optional: слабкі залежності (якщо є inventory, ввімкнути списання залишків).
+• permissions, default_role_grants, entitlement_keys (ключі, які модуль перевіряє), feature_flags.
+• dashboard_nav (пункти меню з потрібним дозволом), url_namespaces (маршрути Dashboard і API), superadmin_pages, overview_widgets.
+• settings_schema (JSON Schema налаштувань модуля для бізнесу), config_keys.
+• Реєстрації в інших реєстрах: event_types, workflow_triggers, workflow_actions, block_types, item_types, order_types, booking_types, search_providers, ai_tasks, notification_templates, analytics_metrics.
+• platform_compat (діапазон версій платформи), status: stable/beta/deprecated/hidden.
+• on_activate(business) / on_deactivate(business) — ідемпотентні хуки (створити дефолтні категорії, зупинити заплановані задачі).
+BusinessModule: status = active / inactive / suspended_by_plan, installed_version, activated_at, deactivated_at, settings (валідований схемою).
+Активація: перевірка флага → entitlement module.<slug> → залежностей (пропонується увімкнути їх разом) → on_activate → подія module_activated.v1 → інкремент access_version.
+Деактивація: дані залишаються; маршрути модуля повертають 404 в Dashboard і 403 module_inactive в API; його тригери Workflow стають неактивними, блоки на сайті рендеряться як порожні (або заглушка в редакторі). Заборона деактивації, якщо на модулі залежить інший активний модуль. Повторна активація — все на місці. Фізичне видалення даних модуля — лише окремою явною дією Owner після експорту або за політикою зберігання.
+Сумісність і версії: у моноліті всі модулі розгортаються разом, тож версія модуля — це версія його контрактів (public.py, події, схеми налаштувань). Тест у CI будує граф залежностей і падає на циклах або несумісних діапазонах. Зміна installed_version бізнесу потрібна лише тоді, коли модуль має data-міграцію налаштувань бізнесу; вона виконується фоново та ідемпотентно.
+8.2 Feature Flags
+• Моделі: FeatureFlag (key, опис, власник, default_enabled, rollout_percent, expires_at — аби старі флаги не жили вічно), FeatureFlagOverride (для бізнесу, галузі або користувача-тестувальника).
+• Обчислення: override бізнесу → override галузі → детермінований відсоток (хеш flag_key + business_id) → default. Кеш у пам'яті процесу на 30 с + інвалідація через Redis pub/sub.
+• Флаги не використовуються для комерційних обмежень — це задача entitlements.
+8.3 Configuration Management
+• ConfigDefinition у коді: key, тип (bool/int/decimal/string/enum/json із JSON Schema), default, допустимі рівні, хто може змінювати на кожному рівні, is_secret = False (секрети заборонені).
+• ConfigValue: scope (platform/industry/business/module/user), scope_id, value, updated_by; кожна зміна створює ConfigChange (старе і нове значення, автор, час) — це і є історія з можливістю відкату.
+• Пріоритет (від найвищого): user → module-у-бізнесі → business → industry → platform → default з коду. Для ключів із прапорцем platform_enforced рівень platform є верхньою межею (наприклад, максимальний розмір файлу: бізнес може зменшити, але не збільшити).
+• Секрети — окремий SecretStore: envelope-шифрування (ключ даних на запис, зашифрований майстер-ключем із змінної середовища або KMS), версія ключа для ротації, запис лише через сервіс, читання лише серверним кодом інтеграцій; в UI — лише останні 4 символи. Залежність cryptography — на погодження.
+• Платформені секрети (ключ Gemini, ключі платіжного провайдера UBP) — у змінних середовища/секрет-менеджері хостингу, не в БД.
+8.4 Entitlements
+• Тариф (PlanVersion) містить набір PlanEntitlement(key, value): module.restaurant = true, sites.max = 1, staff.max = 5, ai.credits.monthly = 500, workflows.active.max = 10, workflows.runs.monthly = 2000, workflows.concurrency = 2, storage.gb = 5, integrations.allowed = [...]. Усі числа тут — приклади, реальні задає Super Admin.
+• Ефективний набір бізнесу = база тарифу за станом підписки (trial = тариф trial; complimentary = тариф гранту; expired = обмежений набір «лише читання та експорт») + платні додатки + EntitlementOverride. Зберігається як знімок і перераховується на події billing.
+• Лічильники: для «статичних» лімітів (сайти, працівники) — підрахунок у транзакції з блокуванням рядка бізнесу; для metered (AI, запуски) — UsageCounter з атомарним UPDATE … SET value = value + n WHERE value + n <= limit.
+• Зниження тарифу не видаляє надлишкові об'єкти: вони стають недоступними для створення нових, а зайві (наприклад, другий сайт) переходять у suspended_by_plan з вибором власника, що залишити активним.
+9. Галузеві модулі
+Галузевий модуль не дублює Core, а розширює його трьома способами: 1:1 таблиці-розширення сутностей Core, власні специфічні моделі та реєстрації в реєстрах (типи позицій, замовлень, бронювань, блоки, тригери, AI-завдання, шаблони сайтів). На старті реалізуються лише ті, що в плані (розділ 24); решта описана, щоб перевірити: Core їх витримає.
+Спільний шаблон галузевого модуля: маніфест з kind=industry; набір capability-модулів, які вмикаються разом із ним; стартовий набір даних (категорії, статуси, шаблони сповіщень); 1–3 шаблони сайтів; шаблони автоматизацій; галузеві метрики аналітики.
+Restaurant — ресторани, кафе, кав'ярні.
+• Моделі: Menu, MenuSection, DishProfile (1:1 до позиції: вихід, алергени, гострота, дієтичні позначки), Recipe/RecipeLine (інгредієнти → inventory), ModifierGroup, DiningTable (ресурс), TableQrCode, KitchenTicket.
+• Core/capabilities: catalog, orders (типи dine_in, takeaway, delivery), bookings (політика столиків: тривалість сидіння, розмір компанії, об'єднання столів), storefront, fulfillment, inventory (опційно), reviews.
+• Функції: меню з доступністю за часом, кошик, доставка/самовивіз, бронювання столиків, QR-меню та замовлення за столиком (окремі entitlements), стоп-лист. Тригери: dish_out_of_stock, new_order. AI: розпізнавання меню з фото/PDF.
+• Інтеграції: агрегатори доставки, ПРРО (див. питання), Google Maps.
+• Розширення: екран кухні (KDS), собівартість страв, програма лояльності.
+Manufacturing — фабрики, цехи, меблеве виробництво.
+• Моделі: ProductSpec (1:1: матеріали, розміри), BillOfMaterials/BomLine, ConfiguratorSchema (правила конфігуратора як декларативні дані, без коду), ProductionOrder, ProductionStage/StageTemplate, Quote/QuoteLine (комерційна пропозиція), PortfolioProject.
+• Core/capabilities: catalog, orders (тип custom_order із станами замір → пропозиція → виробництво → доставка), inventory (матеріали), finance, tasks.
+• Функції: конфігуратор з розрахунком ціни за формулами-даними, виробничі замовлення по етапах, списання матеріалів, собівартість, портфоліо. Тригер: production_request_created.
+• Інтеграції: служби доставки, експорт у CAD/розкрій (майбутнє).
+• Розширення: планування потужностей, закупівлі, облік робочого часу на етапах, виробничий облік у бухгалтерії.
+Retail — магазини та онлайн-торгівля.
+• Моделі: власних майже немає — ProductProfile (1:1: бренд, штрихкод, вага, габарити), Brand. Основа — capability-модулі.
+• Core/capabilities: catalog, orders, storefront, inventory, promotions, fulfillment, payments, reviews.
+• Функції: варіанти, залишки по складах, резерв під замовлення, промокоди, історія покупок. Тригери: low_inventory, order_paid.
+• Інтеграції: Нова Пошта/Укрпошта, платіжні провайдери, ПРРО, маркетплейси (фіди товарів).
+• Розширення: POS для офлайн-магазину, інвентаризація, закупівлі в постачальників.
+Services — будь-які послуги за записом або замовленням.
+• Моделі: ServiceProfile (1:1: тривалість, буфер між записами, передоплата), ServiceStaffAssignment.
+• Core/capabilities: catalog, bookings (політика «запис до фахівця»), staff, orders, payments, reviews.
+• Функції: онлайн-запис, графіки працівників, нагадування, передоплата.
+• Інтеграції: Google Calendar (синхронізація зайнятості), SMS.
+• Розширення: абонементи та пакети послуг, виїзні послуги. Services є базою для Beauty та Auto Service.
+Hospitality — готелі, хостели, апартаменти.
+• Моделі: RoomType (тип позиції каталогу), Room (ресурс), RatePlan/DailyRate (ціна за датою), Stay (заселення: check-in/out, гості), GuestProfile (1:1 до Party).
+• Core/capabilities: catalog, bookings (політика «ночі»: дати без часу, мінімальне проживання), orders (додаткові послуги), payments, parties.
+• Функції: пошук номерів за датами, ціни по днях, check-in/out, історія проживань. Тригер: room_booked.
+• Інтеграції: channel managers / OTA (Booking.com тощо) — майбутнє.
+• Розширення: housekeeping, динамічне ціноутворення, туристичний збір.
+Education & Training — освітні центри, курси, підвищення кваліфікації.
+• Моделі: Course (тип позиції), Program, CourseModule/Lesson, StudyGroup (потік — через programs.Session), Enrollment, LearningMaterial (→ files), Assessment/Question/Attempt, Grade, сертифікати через programs.Certificate.
+• Core/capabilities: catalog, programs, bookings (місця в групі), staff (викладачі), parties (студенти), payments.
+• Функції: розклад, реєстрація, матеріали, тести, оцінювання, сертифікати з перевіркою за кодом. Тригер: course_registration_created. Потребує кабінету студента (питання Q4).
+• Інтеграції: Zoom/Google Meet для онлайн-занять.
+• Розширення: відеокурси, домашні завдання, журнал відвідування.
+Events & Conferences — конференції, форуми, семінари, вебінари, майстер-класи.
+• Моделі (спільні в programs): Event, EventSession, EventSpeaker, EventParticipant, EventRegistration, EventVenue/Hall (ресурси), EventCertificate. Власні моделі events: TicketType (тип позиції), Ticket (QR для входу), EventService (обладнання, кейтеринг, проживання як позиції), FeedbackForm/FeedbackResponse, CheckIn.
+• Core/capabilities: catalog, orders (продаж квитків), payments, bookings (зали, обладнання), parties, staff.
+• Функції: програма заходу, доповідачі, реєстрація з лімітом місць, квитки, чек-ін, зворотний зв'язок, сертифікати. Тригер: conference_registration_created.
+• Інтеграції: відеоплатформи для вебінарів, email-розсилки.
+• Розширення: спонсори, схема місць, мобільний портал учасника, нетворкінг.
+Construction — будівельні та ремонтні компанії.
+• Моделі: Project (об'єкт будівництва), ProjectPhase, Estimate/EstimateLine (кошторис), WorkAct (акт виконаних робіт), MaterialRequest, SiteDiaryEntry.
+• Core/capabilities: parties (замовники, підрядники), catalog (роботи, матеріали), inventory, finance (аванси, оплати за етапами), tasks, files.
+• Функції: кошториси, етапи, акти, фотозвіти, бюджет проєкту vs факт.
+• Інтеграції: експорт кошторисів, ЕДО (електронний документообіг) — майбутнє.
+• Розширення: діаграма Ганта, техніка, охорона праці.
+Logistics — перевезення та експедиція.
+• Моделі: Shipment, ShipmentLeg, Vehicle (ресурс), Driver (→ staff), Route/RouteStop, TrackingEvent, Tariff (тарифи за зонами/вагою як дані).
+• Core/capabilities: orders (тип shipment_order), bookings (транспорт), parties, staff, finance, fulfillment.
+• Функції: розрахунок вартості, відстеження статусу на публічному сайті, документи на перевезення.
+• Інтеграції: GPS-трекери, карти, перевізники.
+• Розширення: оптимізація маршрутів, митні документи, складська логістика.
+Tourism — туристичні агенції, туроператори, екскурсії.
+• Моделі: Tour (тип позиції), TourDeparture (дата виїзду, місця — ресурс із capacity), Itinerary/ItineraryDay, TravelerProfile (1:1 до Party: паспортні дані — зашифровані), TourBooking (розширення бронювання).
+• Core/capabilities: catalog, bookings, orders, payments (передоплата, доплата), parties, files (договори, ваучери).
+• Функції: каталог турів, виїзди з місцями, бронювання групи, програма туру, документи туристів.
+• Інтеграції: системи бронювання готелів/квитків (майбутнє).
+• Розширення: динамічне пакетування, страхування, візова підтримка.
+Beauty — салони краси, барбершопи, SPA. Надбудова над Services.
+• Моделі: ClientCard (1:1 до Party: тип шкіри/волосся, протипоказання — чутливі дані), ProcedureRecord (що зроблено, матеріали, фото до/після), ServicePackage, GiftCertificate.
+• Core/capabilities: services, bookings, staff, inventory (витратні матеріали), promotions, reviews.
+• Функції: запис до майстра, картка клієнта, сертифікати, абонементи, нагадування про повторний візит, відсоток майстру.
+• Інтеграції: Instagram-запис, SMS/месенджери.
+• Розширення: програма лояльності, продаж косметики (через Retail).
+Auto Service — СТО, шиномонтаж, детейлінг. Надбудова над Services.
+• Моделі: Vehicle (авто клієнта: VIN, номер, пробіг → Party), WorkOrder (заказ-наряд: тип замовлення зі станами діагностика → погодження → ремонт → видача), Bay (пост — ресурс), PartUsage, InspectionChecklist.
+• Core/capabilities: services, orders, bookings, inventory (запчастини), staff, parties.
+• Функції: запис на пост, заказ-наряди з роботами та запчастинами, історія обслуговування авто, погодження витрат клієнтом онлайн.
+• Інтеграції: каталоги запчастин, постачальники, VIN-декодери.
+• Розширення: нагадування про ТО за пробігом, гарантія на роботи, флот корпоративних клієнтів.
+Майбутні галузі (Medicine, Legal Services, Sports тощо) додаються за тим самим шаблоном без змін Core. Окрема примітка: Medicine працює з медичною таємницею та потребуватиме окремого юридичного аналізу і, ймовірно, посилених вимог до шифрування на рівні полів — це враховано механізмом SecretStore/шифрованих полів у kernel.
+10. API-архітектура
+REST на DRF із версією в URL (/v1/), єдиним форматом помилок і обов'язковими деклараціями прав для кожного ендпоінту. Той самий API використовують власні редактори (Builder, Workflow) і в майбутньому — зовнішні інтегратори.
+Групи ендпоінтів:
+Префікс
+Аудиторія
+Автентифікація
+/v1/auth/*, /v1/me/*
+Користувач без бізнес-контексту
+Сесія + CSRF
+/v1/b/{business_id}/<module>/*
+Дані бізнесу
+Сесія + CSRF або API-ключ бізнесу (зі скоупами)
+/v1/public/sites/{site}/*
+Публічний сайт (кошик, доступність, форми)
+Анонімно, суворий rate limit, CAPTCHA на формах
+/v1/platform/*
+Super Admin
+Сесія platform staff + 2FA
+/webhooks/*
+Платіжні провайдери, інтеграції
+Підпис запиту + токен ендпоінту
+Стандарти:
+• Відповідь: ресурс або {"data": [...], "next_cursor": "…"} для списків. Гроші — рядком із фіксованою точністю ("amount": "1250.00", "currency": "UAH"), ніколи float. Дати — ISO 8601 з часовим зсувом (UTC).
+• Помилки: RFC 9457 Problem Details: type, title, status, detail, code (стабільний машинний код: permission_denied, module_inactive, entitlement_exceeded, version_conflict, invalid_transition), errors (помилки полів), correlation_id. Тексти локалізовані за Accept-Language.
+• Пагінація: cursor-based (стабільна при вставках, швидка на великих таблицях); limit ≤ 100.
+• Фільтри і сортування: лише зі списку дозволених полів у view (?status=paid&created_after=…&ordering=-created_at). Власна невелика реалізація або django-filter (на погодження).
+• Ідемпотентність: заголовок Idempotency-Key обов'язковий для створення замовлень, платежів, повернень, бронювань, проводок. Таблиця IdempotencyRecord(business, key, endpoint, request_hash, response, status, expires_at): повтор із тим самим тілом → та сама відповідь; із іншим тілом → 422; паралельний → 409.
+• Конкурентні зміни: кожен редагований ресурс повертає ETag (поле version); PATCH/переходи стану вимагають If-Match, інакше 428; незбіг → 412 version_conflict.
+• Переходи стану — окремі дії (POST /orders/{id}/transitions {"to": "confirmed"}), а не PATCH поля status.
+• Rate limiting: DRF throttles на Redis: за IP для анонімних, за користувачем і за бізнесом для автентифікованих, окремі суворі ліміти для login, password reset, активації кодів доступу, AI. Заголовки RateLimit-* і Retry-After.
+• Версіонування: у межах v1 дозволені лише сумісні зміни (нові опційні поля, нові ендпоінти). Несумісна зміна → v2 поруч; v1 отримує заголовки Deprecation/Sunset і підтримується щонайменше визначений період (пропозиція: 12 місяців).
+• Документація: OpenAPI 3.1 з коду (drf-spectacular, на погодження); схема зберігається в репозиторії, CI порівнює її з попередньою та падає на несумісних змінах у v1.
+• Correlation ID: вхідний X-Request-ID або згенерований; передається в логи, події, Celery-задачі та відповідь.
+Сервісний шар: view → серіалізатор (лише валідація формату) → сервіс (бізнес-правила, транзакція, аудит, події) → моделі. Жодної бізнес-логіки в save(), сигналах Django чи серіалізаторах. Той самий сервіс викликають API, Dashboard-форми, Workflow-дії, AI-застосування і імпорт — тому правила неможливо обійти через інший канал. Сервіс приймає явний Actor (хто діє: користувач, система, workflow, AI-за підтвердженням користувача).
+11. Event Bus, Transactional Outbox, фонові задачі
+Подія записується в таблицю outbox у тій самій транзакції, що й зміна даних, і доставляється споживачам «щонайменше один раз»; споживачі ідемпотентні. Втрата події між комітом БД і чергою стає неможливою.
+Конверт події (типізований dataclass + JSON Schema в реєстрі):
+{
+  "event_id": "0193… (UUIDv7)",
+  "type": "orders.order_paid",
+  "version": 1,
+  "business_id": "…",
+  "occurred_at": "2026-11-30T16:31:00Z",
+  "actor": {"type": "user", "id": "…"},
+  "correlation_id": "…",
+  "causation_id": "… (подія-причина, для ланцюжків workflow)",
+  "aggregate": {"type": "orders.order", "id": "…", "version": 7},
+  "payload": {"order_id": "…", "total": "1250.00", "currency": "UAH"}
+}
+Payload містить ідентифікатори та ключові факти, без чутливих даних (не телефони, не адреси). Споживач читає актуальні дані через public.py модуля.
+Потік:
+1.  Сервіс у transaction.atomic() змінює дані та викликає events.publish(OrderPaid(...)) → INSERT у OutboxEvent (status pending). Виклик поза транзакцією → виняток.
+2.  transaction.on_commit ставить легкий сигнал релею (для низької затримки). Незалежно від цього релей щосекунди опитує outbox — сигнал лише прискорення, а не гарантія.
+3.  Релей (окремий процес або Celery-задача в черзі outbox) бере пачку SELECT … FOR UPDATE SKIP LOCKED у порядку id (UUIDv7 відсортований за часом) і для кожного підписника ставить Celery-задачу handle_event(consumer, event_id) у чергу споживача. Позначає подію dispatched.
+4.  handle_event встановлює tenant-контекст із події, у власній транзакції вставляє ConsumerReceipt(consumer, event_id) (унікальний індекс) і виконує обробник. Конфлікт унікальності = вже оброблено, вихід без помилки.
+5.  Помилка → retry з експоненційною затримкою та jitter (наприклад, 8 спроб до ~1 год); після вичерпання → DeadLetter + алерт; Super Admin може виконати replay.
+6.  Очищення: OutboxEvent партиціонується за місяцями; доставлені події зберігаються заданий строк (пропозиція: 90 днів) для діагностики та replay.
+Два режими обробників: sync (у тій самій транзакції — лише для інваріантів тієї самої межі та рідко; наприклад, оновити payment_status замовлення) та async (за замовчуванням, через outbox). Список sync-обробників — у маніфесті і перевіряється на рев'ю.
+Версіонування подій: додавання опційного поля — та сама версія; будь-яка інша зміна — v2, і продюсер певний час публікує обидві (або реєстр має upcaster v1→v2). Схеми подій — контракт модуля; CI порівнює їх із зафіксованими копіями. Подія для використання в тригерах Workflow додатково позначається public_to_workflows=True і має людський опис полів.
+Чому не Django signals і не окремий брокер (Kafka/RabbitMQ): сигнали синхронні, нетипізовані й губляться при збоях; окремий брокер — зайва інфраструктура для моноліту. Outbox у PostgreSQL + Celery/Redis дає надійність на наявному стеку; інтерфейс publish/subscribe дозволить замінити транспорт без змін у модулях.
+11.1 Фонові задачі (Celery + Redis)
+Черга
+Вміст
+Особливості
+critical
+Обробка платіжних webhooks, billing
+Окремі воркери, короткі задачі
+outbox
+Релей і легкі обробники подій
+Висока паралельність
+default
+Звичайні задачі модулів, індексація пошуку
+
+notifications
+Email, in-app, майбутні канали
+Rate limit на провайдера
+workflows
+Кроки автоматизацій
+Fair scheduling між бізнесами
+ai
+Виклики Gemini/Ollama
+Довгі тайм-аути, низька конкуренція, окремий пул
+heavy
+Експорти, звіти, імпорти, рендер PDF, обробка зображень
+prefetch=1, ліміт пам'яті
+beat
+Планувальник (Celery beat, один екземпляр)
+Лише ставить задачі в інші черги
+Правила для всіх задач:
+• Базовий клас TenantTask (або PlatformTask для платформних): обов'язкові business_id, actor, correlation_id; аргументи — лише ідентифікатори та примітиви (не об'єкти моделей).
+• Задачі ідемпотентні: acks_late=True, reject_on_worker_lost=True для критичних; перед дією перевіряється стан об'єкта.
+• soft_time_limit/time_limit задаються для кожного типу; retry лише для тимчасових помилок (мережа, 5xx, блокування), не для помилок валідації.
+• Довгі затримки (дні, тижні) не зберігаються як Celery eta (Redis-брокер передає такі задачі повторно після visibility timeout). Замість цього — таблиця ScheduledJob/WorkflowTimer у PostgreSQL, яку beat опитує щохвилини.
+• Fair scheduling: ліміт одночасних задач на бізнес у чергах workflows, ai, heavy — семафор у Redis; один бізнес не може забрати всі воркери.
+• Кожне виконання періодичної задачі записується в ops.JobRun; відсутність успішного запуску в очікуваному вікні → алерт.
+12. Файлове сховище
+Файли зберігаються в S3-сумісному об'єктному сховищі, у базі — лише метадані; доступ до приватних файлів — лише через короткоживучі підписані URL після перевірки прав. Локально та на старті підійде MinIO в Docker; у prod — будь-який S3-сумісний провайдер (вибір — питання до власника). Залежності django-storages + boto3 — на погодження.
+Бакет
+Вміст
+Доступ
+ubp-private
+Документи, фінансові файли, експорти, вкладення підтримки
+Лише presigned GET на 5–15 хв
+ubp-public
+Зображення опублікованих сайтів і каталогу (у т.ч. ресайзи)
+Публічно через CDN, ключі непередбачувані
+ubp-quarantine
+Щойно завантажені файли до перевірки
+Лише сервер; lifecycle-видалення через 24 год
+Ключ об'єкта: b/{business_id}/{module}/{yyyy}/{mm}/{file_uuid} — оригінальне ім'я файлу лише в метаданих (захист від path traversal і вгадування).
+Завантаження:
+1.  Клієнт просить POST /files/uploads з ім'ям, розміром, заявленим типом, призначенням. Сервер перевіряє право, квоту сховища, білий список розширень для цього призначення і ліміт розміру.
+2.  Сервер видає presigned POST у ubp-quarantine з умовою content-length-range; файл йде напряму в сховище, не через Django.
+3.  finalize_upload (Celery heavy): фактичний розмір, sha256, визначення MIME за вмістом (libmagic) та збіг із розширенням, для зображень — перекодування через Pillow (знищує вбудовані payload і EXIF з геолокацією), для SVG — заборона або санітизація, для PDF/Office — без виконання макросів; опційно антивірус ClamAV (питання).
+4.  Успіх → переміщення в цільовий бакет, StoredFile.status = ready, подія file_uploaded; невдача → rejected з причиною.
+Життєвий цикл: файл без прив'язки до об'єкта протягом 24 год видаляється; видалений користувачем файл — soft delete із фізичним видаленням після строку відновлення (пропозиція: 30 днів); фінансові документи мають retention_class=financial і не видаляються раніше законодавчого строку зберігання (строк — конфігурація, уточнюється з юристом). Версії документів — окремі DocumentVersion з власними файлами. Версіонування бакета увімкнене для захисту від випадкового видалення.
+Квоти: сума size активних файлів бізнесу порівнюється з entitlement storage.gb; перевищення блокує нові завантаження, але не читання.
+Альтернатива: локальна файлова система сервера — простіше на старті, але блокує горизонтальне масштабування і ускладнює бекапи. Рекомендую S3-інтерфейс від першого дня.
+13. AI Orchestrator
+AI ніколи не пише в бізнес-дані напряму: будь-який результат — це AISuggestion, яку перевірено схемою та правилами і яку застосовує користувач через звичайний доменний сервіс зі своїми правами. Бізнес-модулі не знають, який провайдер виконав запит.
+Компоненти (modules/ai):
+• ProviderAdapter (інтерфейс): generate(messages, output_schema, params) → ProviderResult(text|json, usage, latency, finish_reason), health(), capabilities() (текст, зображення/PDF на вході, структурований вивід, контекстне вікно).
+    ◦ GeminiAdapter — офіційний SDK google-genai, режим JSON-виводу зі схемою; ключ — змінна середовища; модель — конфігурація.
+    ◦ OllamaAdapter — HTTP API Ollama (параметр format з JSON Schema), тайм-аути, перевірка доступності та наявності моделі, обмеження паралельних запитів (контроль ресурсів GPU/CPU).
+    ◦ Новий провайдер = новий адаптер + запис у AIProviderConfig; бізнес-модулі не змінюються.
+• AITaskDefinition (реєструється модулем у маніфесті): ключ (catalog.generate_description, restaurant.parse_menu, finance.classify_expense, websites.generate_page, localization.translate, workflows.draft_automation, assistant.answer), версіонований шаблон промпту, JSON Schema виводу, context_builder (які дані бізнесу можна передати), validators (доменні перевірки), політика провайдерів (дозволені, пріоритет, fallback, local_only для чутливих документів), ціна в AI-кредитах, потрібний дозвіл, рівень критичності (low — можна вставити в чернетку форми; high — обов'язкове явне підтвердження).
+• AIOrchestrator.run(task_key, inputs, actor): перевірка права та entitlement (ai.credits) → збір контексту в tenant-контексті → вибір провайдера → виклик (Celery ai, тайм-аут, retry на тимчасових помилках, fallback на іншого провайдера, якщо дозволено) → парсинг і валідація JSON Schema (одна повторна спроба з помилкою в промпті) → доменні валідатори → AISuggestion → списання кредитів → запис AIRequest.
+• Моделі: AIProviderConfig (платформа: провайдер, endpoint, моделі, статус, ліміти), AIRequest (business, task, провайдер, модель, версія промпту, токени, тривалість, статус, хеш входу; сирі промпти зберігаються коротко або не зберігаються — питання), AISuggestion (target, запропоновані зміни як diff, статус: pending/applied/edited_and_applied/rejected/expired, хто застосував), AIConversation/AIMessage для бізнес-помічника.
+Захист від вигаданих даних (обов'язкова політика для всіх завдань):
+• Поля категорій price, amount, quantity, stock, tax, legal, spec (технічні характеристики) у схемах виводу позначені x-ubp-grounded. Валідатор приймає таке значення лише якщо воно дослівно присутнє в джерелі (вхідні дані, OCR-текст документа, база); інакше — null і позначка «потрібно ввести вручну».
+• Розпізнавання меню чи документа: кожне витягнуте число має вказати фрагмент джерела (source_span); в UI воно показується поруч із зображенням для звірки.
+• Фінансова аналітика: цифри рахує код (SQL-агрегати), AI лише пояснює готові цифри. Будь-яке число в відповіді, якого немає в наданому контексті, позначається як непідтверджене.
+• Переклад: валідатор порівнює числа, дати, одиниці виміру і плейсхолдери оригіналу й перекладу; розбіжність → переклад відхиляється або позначається. Затверджені переклади AI не перезаписує.
+• Автоматизації від AI створюються лише як чернетка WorkflowVersion з типів вузлів з реєстру; активація — вручну.
+• Бізнес-помічник має доступ лише до «інструментів читання» (селектори з перевіркою прав користувача) та може лише пропонувати дії у вигляді AISuggestion.
+Безпека: дані користувача в промпті чітко відокремлені від інструкцій і вважаються недовіреними (захист від prompt injection через текст товару чи документа); навіть успішна ін'єкція не може нічого записати, бо запис іде через людину. Контекст не містить даних інших бізнесів; кеш відповідей — tenant-scoped. Для чутливих типів (фінансові документи, персональні дані) бізнес може увімкнути local_only (лише Ollama). Умови обробки даних зовнішнім провайдером фіксуються в політиці конфіденційності.
+Облік і ліміти: AI-кредити (абстрактна одиниця, не токени) списуються за ціною завдання; собівартість у токенах і доларах рахується для Super Admin. Глобальний «аварійний вимикач» AI та денний бюджет платформи на зовнішніх провайдерів.
+Тести: фейковий адаптер для детермінованих тестів; набір золотих прикладів (меню, чеки) для періодичної оцінки якості реальних провайдерів після зміни моделі чи промпту; тести валідаторів на вигадані ціни; тест перемикання на fallback.
+14. Website System і Builder
+Шаблон і Drag & Drop — два способи створити один і той самий артефакт: версіонований JSON-документ сторінки з блоків. Шаблон — це набір готових документів + тема, які копіюються в сайт і далі редагуються тим самим редактором.
+Моделі (modules/websites):
+• Site (назва, статус: draft/published/unpublished/suspended, тема, налаштування теми, основна мова, увімкнені мови, SEO-дефолти, published_snapshot_id).
+• Page (сайт, slug, тип: home/about/catalog/product/services/team/contacts/blog/blog_post/reviews/faq/policy/custom, порядок, draft_revision, published_revision, SEO за мовами).
+• PageRevision — незмінний знімок: document JSONB, document_schema_version, kind: autosave/manual/published/restored, автор. Автозбереження оновлює одну робочу чернетку, а раз на N хвилин чи при явному збереженні фіксує ревізію (історія не роздувається).
+• PageTextTranslation (сторінка, мова, block_uid, field_path, текст, source_hash, статус: draft/ai_suggested/approved) — див. розділ 18.
+• NavigationMenu/MenuItem (посилання на сторінку, категорію або URL).
+• Theme (платформа: дизайн-токени — кольори, шрифти з дозволеного списку, радіуси, відступи; версія) і SiteThemeSettings (перевизначення токенів бізнесом).
+• SiteTemplate (галузь, опис, прев'ю, версія, тема, структура сторінок із документами, required_modules, статус).
+• Domain (hostname, тип platform_subdomain/custom, токен верифікації, verification_status, tls_status, last_error, is_primary).
+• BlockTypeDefinition (реєстр у коді; див. нижче), FormSubmission (заявки з форм → подія → CRM-лід).
+Документ сторінки:
+{
+  "schema_version": 1,
+  "blocks": [
+    {
+      "uid": "b_7f3k2",
+      "type": "core.hero",
+      "type_version": 2,
+      "settings": {"layout": "split", "image": {"file_id": "…"}},
+      "content": {"title": "Свіжа кава щодня", "cta": {"label": "Меню", "link": {"page": "menu"}}},
+      "data": {"source": "none"},
+      "style": {"background": "token:surface-alt", "padding": "lg"},
+      "responsive": {"mobile": {"layout": "stacked", "hidden": false}},
+      "children": []
+    },
+    {
+      "uid": "b_9q1m8",
+      "type": "restaurant.menu",
+      "type_version": 1,
+      "data": {"source": "restaurant.menu", "menu_id": "…", "show_allergens": true}
+    }
+  ]
+}
+• content — тексти основною мовою (переклади — окремо); data — прив'язка до живих даних бізнесу через зареєстрований DataSource модуля (каталог, меню, команда, відгуки, контакти бізнесу), тому шаблони не містять чужих цін чи назв.
+• style містить лише значення зі словника (токени теми, фіксовані шкали відступів) — довільний CSS заборонений. Колір із пікера дозволений лише як hex за регулярним виразом.
+• Рич текст зберігається як структурований JSON (абзаци, списки, жирний, посилання), а не сирий HTML; якщо HTML неминучий (імпорт) — санітизація білим списком (nh3, на погодження). Посилання — лише http(s), mailto, tel та внутрішні.
+Реєстр блоків. Кожен тип блоку реєструє модуль: type (core.* або <industry>.*), version, JSON Schema для settings/content/data/style/responsive, Django-шаблон рендеру, схема форми налаштувань для редактора, дозволені дочірні блоки, required_module, migrations (функції v1→v2), прев'ю-іконка, дані-заглушка для редактора. Універсальні блоки ТЗ (Hero, Text, Image, Gallery, Catalog, Product Card, Service List, Reviews, Team, Contacts, Map, FAQ, CTA, Footer, Navigation + Section/Columns для компонування, Form) — у websites; галузеві (RestaurantMenu, DishCard, TableBooking, FurnitureCatalog, ProductConfigurator, ProductionPortfolio, ProductGrid, ProductDetails, Cart, ServiceBooking, StaffSchedule, ServiceCard, HotelRoom, RoomSearch, ReservationForm, CourseCatalog, CourseDetails, ConferenceProgram, EventRegistration, SpeakerCard, EventSchedule) — у своїх модулях.
+Версіонування та міграція блоків: при читанні документа кожен блок із type_version < current проходить ланцюжок чистих функцій-міграцій (lazy upcast); фонова задача за потреби переписує чернетки пачками. Опубліковані ревізії не переписуються: рендерер виконує upcast у пам'яті. Шаблон рендеру підтримує лише поточну версію. Тести: для кожної міграції є фікстури старої версії; невідомий тип блоку (модуль вимкнений) зберігається як є і не рендериться.
+Рендеринг і безпека: лише серверний рендер Django-шаблонів з автоекрануванням; жодних кастомних скриптів із блоків; інтерактив (кошик, бронювання) — готові Alpine-компоненти платформи, налаштовані даними. Суворий CSP на публічних сайтах. Вставки сторонніх сервісів (карта, відео, Google Analytics) — лише за білим списком провайдерів і з урахуванням cookie consent.
+Публікація: перевірка всіх сторінок схемами → заморозка ревізій у SiteSnapshot (атомарне перемикання всього сайту) → інвалідація кешу/CDN → перегенерація sitemap → Audit Log + подія site_published. Відкат — публікація попереднього знімка. Попередній перегляд — рендер чернетки за підписаним тимчасовим посиланням з noindex.
+SEO: meta title/description, slug, Open Graph, canonical, hreflang (автоматично з увімкнених мов), sitemap.xml, robots.txt, структуровані дані schema.org, які генерують блоки модулів (Restaurant, Product, Event, LocalBusiness), редиректи 301 при зміні slug.
+Домени та SSL: піддомен платформи з wildcard-сертифікатом. Власний домен: бізнес додає CNAME (або A для apex) + TXT-запис верифікації → фонова перевірка DNS з зрозумілими помилками → автоматичний випуск сертифіката Let's Encrypt. Рекомендую reverse proxy Caddy з on-demand TLS: перед випуском він питає endpoint UBP /internal/tls-allowed?domain=, і сертифікат випускається лише для верифікованих доменів (захист від вичерпання лімітів Let's Encrypt). Caddy — інфраструктурний компонент поза погодженим стеком, тому винесений у питання (альтернатива: Nginx + certbot із власною оркестрацією — складніше).
+Редактор (Builder):
+• Архітектура «документ → команди → новий документ»: усі зміни (додати, перемістити, видалити, дублювати, змінити поле) — команди на чистому JS-ядрі; undo/redo — стек команд. UI (Alpine) лише відображає стан, тому дизайн редактора можна змінити без переписування логіки.
+• Попередній перегляд у iframe з тим самим серверним рендером (фрагментне оновлення зміненого блоку) — тож редактор показує рівно те, що побачить відвідувач; перемикач desktop/tablet/mobile.
+• Автозбереження з debounce через API з If-Match; конфлікт (два редактори) → попередження і вибір версії; м'яке блокування сторінки з показом, хто редагує.
+• Мобільний режим: список блоків із кнопками вгору/вниз і формами налаштувань замість перетягування.
+• Drag & Drop: бібліотека SortableJS (невелика, без залежностей) або власна реалізація на Pointer Events — питання до власника.
+Ліміти тарифу: кількість сайтів, сторінок, власні домени, доступні шаблони, приховання бейджа «Створено на UBP» — усе entitlements.
+15. Accounting
+Accounting — окремий модуль подвійного запису, який слухає події payments, finance, orders і перетворює їх на проводки за налаштовуваними правилами. Клієнтів, платежів, документів і контрагентів він не дублює — посилається на них.
+Три рівні грошей (вимога ТЗ):
+Рівень
+Сутність
+Застосунок
+Що фіксує
+Приклад
+Платіж
+Payment
+payments
+Спробу та результат оплати в провайдера
+Клієнт оплатив 1250 грн карткою, статус succeeded
+Рух коштів
+MoneyTransaction
+finance
+Де і коли гроші фактично з'явилися/зникли
++1250 грн на рахунку еквайрингу, мінус комісія
+Проводка
+JournalEntry + JournalLine
+accounting
+Бухгалтерське відображення за планом рахунків
+Дт грошові кошти / Кт дохід + податкові зобов'язання
+Один платіж може породити кілька рухів і проводок (комісія еквайрингу, часткове повернення), а рух без платежу (готівкова витрата) — це норма.
+Моделі:
+• ChartOfAccountsTemplate (платформа: шаблони плану рахунків — спрощений для ФОП, план рахунків за українськими НП(С)БО для юросіб, міжнародний базовий) → ChartOfAccounts бізнесу → LedgerAccount (код, назва, тип: актив/пасив/капітал/дохід/витрата, батьківський рахунок, аналітика: контрагент/працівник/проєкт).
+• AccountingPeriod (місяць/квартал, статус open/closing/closed/locked). У закритий період проводки не додаються; виправлення — у поточному періоді з посиланням.
+• JournalEntry (номер, дата, період, опис, source_type/source_id, posting_rule, reverses_id, автор, posted_at) + JournalLine (рахунок, дебет, кредит Decimal(18,2), валюта, сума в базовій валюті, курс, аналітика). Інваріант: ∑Дт = ∑Кт в базовій валюті (deferred constraint trigger у БД + перевірка в сервісі).
+• Проводки незмінні: редагування та видалення заборонені (на рівні прав ролі БД); зміна = сторно-проводка + нова проводка. Це і є повна історія фінансових операцій.
+• PostingRule (подія → шаблон проводки з формулами на обмеженій мові виразів без довільного коду: payload.total, payload.tax_total; версіонується; шаблони за замовчуванням для кожного типу податкового профілю).
+• TaxProfile (бізнес: ФОП група 1/2/3, загальна система, платник ПДВ так/ні, дати дії), TaxRuleSet (платформа: ставки, ліміти доходу, податковий календар — як версіоновані дані з effective_from/to, що оновлює Super Admin без релізу), TaxRecord (розраховані показники за період, статус draft/reviewed), TaxCalendarEvent.
+• PayrollRun (період, статус draft/calculated/approved/paid), PayrollLine (працівник зі staff, нарахування, премії, утримання, нарахування на фонд оплати), CompensationTerms (оклад, ставка, відсоток, бонусні правила). Затвердження → проводки; виплата → MoneyTransaction.
+• FinancialReport — збережені знімки звітів (для історії та експорту); самі звіти рахуються з журналу проводок.
+Звіти (з журналу проводок): доходи та витрати, P&L, Cash Flow (з MoneyTransaction), дебіторська/кредиторська заборгованість із старінням (aging) за рахунками-фактурами, оборотно-сальдова відомість, баланс, книга обліку доходів ФОП, податкові показники за період. Для швидкості — таблиця агрегатів AccountPeriodBalance, що оновлюється при проведенні та перевіряється звіркою з журналом.
+Українська специфіка: формули й ставки (ЄП, ЄСВ, ПДФО, військовий збір, ПДВ, ліміти груп ФОП) — лише дані в TaxRuleSet із датами дії, а не код. Система готує дані для звітності, але не заявляє автоматичного формування офіційної податкової звітності; кожен набір правил перед введенням перевіряє професійний бухгалтер, а в інтерфейсі видно дату останнього оновлення правил. Інтеграції з електронним кабінетом платника, банківськими виписками та ПРРО — через integrations, пізніше.
+Гроші та округлення: усі суми — Decimal, NUMERIC(18,2) для сум, NUMERIC(18,6) для курсів і цін за одиницю; округлення ROUND_HALF_UP до точності валюти на рівні рядка; різниці округлення — на окремий рахунок. Валютні операції зберігають курс на дату операції.
+Ролі та аудит: роль Accountant — повний доступ до модуля, без доступу до сайту й персоналу; зарплатні дані — окремий дозвіл accounting.payroll.view. Проведення, сторно, закриття періоду, зміна правил проведення та затвердження зарплати — у Audit Log.
+Тести: баланс усіх проводок (property-based тест на випадкових послідовностях операцій — залежність hypothesis на погодження), заборона змін у закритому періоді, звірка агрегатів із журналом, округлення, еталонні приклади розрахунку податків, підготовлені бухгалтером.
+16. Workflow Automation
+Автоматизація — це декларативний граф із вузлів лише зареєстрованих типів, який виконує інтерпретатор на Celery з жорсткими лімітами. Довільного коду немає ніде: умови — структуровані вирази, дані між кроками — посилання на шляхи в контексті.
+Два застосунки: workflows (визначення, версії, редактор, шаблони, реєстр типів вузлів) і workflow_engine (виконання, таймери, журнали, ліміти). Розділення дозволяє масштабувати виконання окремими воркерами та змінювати редактор без ризику для двигуна.
+Моделі (остаточний набір замість 10 зі списку ТЗ):
+Модель
+Призначення
+Примітка
+Workflow
+Автоматизація бізнесу: назва, статус draft/active/paused/archived, active_version, автор
+
+WorkflowVersion
+Незмінний граф у JSON (graph, schema_version)
+Замінює WorkflowNode і WorkflowConnection як таблиці: граф читається цілим і версіонується цілим
+WorkflowTriggerBinding
+Індекс «тип події → активні версії» для швидкого зіставлення
+Оновлюється при активації
+WorkflowRun
+Один запуск: версія, тригерна подія, контекст, статус running/waiting/succeeded/failed/canceled/limited, лічильник кроків, глибина
+UNIQUE(workflow_version, trigger_event_id) — ідемпотентність запуску
+WorkflowStepRun
+Виконання вузла: вхід, вихід, статус, спроби, помилка, тривалість
+UNIQUE(run, node_id, iteration) — крок не виконується двічі
+WorkflowTimer
+Очікування Delay/Wait до fire_at
+Опитується beat, не Celery eta
+WorkflowTemplate
+Шаблони платформи та галузей (граф + параметри)
+
+WorkflowTrigger/WorkflowAction
+Не таблиці, а реєстр у коді (NodeTypeDefinition), синхронізований у таблицю для Super Admin (вмикання, ліміти)
+Модуль сам реєструє свої тригери та дії
+WorkflowLog
+Журнал подій виконання (текстові записи для налагодження)
+Партиціонування, коротший строк зберігання
+ApprovalRequest
+Підтвердження людиною (фінансові дії, вузол «чекати затвердження»)
+Використовується також AI
+Типи вузлів (NodeTypeDefinition): key (orders.order_created, notifications.send_email, tasks.create_task), категорія (trigger/condition/action/flow), версія, JSON Schema конфігурації, схема виходу (для підказок в редакторі), потрібний дозвіл, потрібний модуль, entitlement, side_effect_class (none/notify/data_write/financial/external_call), requires_approval, idempotent (або ключ ідемпотентності), тайм-аут, політика retry за замовчуванням, Python-обробник у коді модуля (написаний розробниками платформи, не користувачами).
+• Тригери: будь-яка подія з public_to_workflows=True (нове замовлення, оплата, новий клієнт, бронювання, зміна статусу, галузеві події), розклад (cron у часовому поясі бізнесу), наближення дати («за N годин до booking.start» — через таймери, що створюються/переносяться подіями бронювання), вхідний webhook (підписаний URL зі схемою payload), ручний запуск.
+• Умови: дерево all/any/not з операторами eq, ne, gt, gte, lt, lte, in, contains, is_empty, between над типізованими шляхами (trigger.order.total, steps.check.output.status). Суми порівнюються як Decimal.
+• Дії: email, внутрішнє сповіщення, створити завдання, змінити статус (через state machine сутності), створити документ зі шаблону, фінансова дія (лише через ApprovalRequest), виклик інтеграції/вихідний webhook, запуск іншої автоматизації.
+• Керування потоком: IF/ELSE, Switch, Delay, Wait (до події або тайм-ауту), For-each з лімітом ітерацій, Parallel + Join, Retry (перевизначення політики на вузлі), Error Handler (гілка на помилку), Stop.
+Виконання: подія → workflow_engine як споживач outbox знаходить binding-и → перевірка модуля, entitlement (workflows.runs.monthly) і ліміту одночасних запусків → WorkflowRun → кожен вузол — окрема Celery-задача в черзі workflows (стан зберігається в БД після кожного кроку, тому падіння воркера не втрачає прогрес). Дії виконуються від імені технічного актора workflow:<id> з правами, обмеженими правами автора на момент активації (втрата прав автором → автоматизація паузиться з повідомленням).
+Захисти:
+• Валідація графа перед активацією: схеми вузлів, досяжність, відсутність циклів поза For-each, коректні типи посилань, наявність прав і модулів для всіх дій.
+• Ліміти запуску: максимум кроків, ітерацій For-each, глибина вкладених запусків (захист від A→B→A через causation_id), загальна тривалість. Автоматизація не спрацьовує на події, спричинені нею ж у тому самому ланцюжку. Перевищення → статус limited + сповіщення.
+• Ідемпотентність дій: ключ run_id + node_id + iteration передається в доменний сервіс як Idempotency-Key; фінансові дії — лише після підтвердження людиною й із лімітом суми.
+• Вихідні HTTP-виклики: SSRF-захист (заборона приватних IP після DNS-резолву, лише https, тайм-аути, ліміт розміру відповіді).
+• Модуль деактивовано або тариф знижено → залежні автоматизації паузяться, не видаляються.
+Редактор: полотно на SVG + Alpine (вузли, з'єднання, перетягування, панель налаштувань, генерована зі схеми вузла); мобільний режим — вертикальний список кроків з гілками. Функції: перевірка логіки, тестовий запуск (dry-run з фейковими або реальними даними, але дії з побічними ефектами лише симулюються), історія виконань із підсвічуванням шляху на графі, імпорт/експорт JSON (із повторною валідацією та без чужих id), дублювання.
+Ліміти тарифу (налаштовуються в Super Admin): активні автоматизації, запуски на місяць, одночасні виконання, доступні інтеграції та типи вузлів, строк зберігання історії.
+17. SaaS Billing
+Тарифи, ціни та ліміти — версіоновані дані, які редагує Super Admin; підписка закріплена за конкретною версією тарифу, тому зміна ціни не зачіпає чинних підписників без повідомлення. Дані бізнесу ніколи не видаляються через стан підписки.
+Моделі (platform/billing):
+• Plan (ключ: starter/professional/business/enterprise, локалізована назва, публічний/прихований, архівований) → PlanVersion (незмінна після публікації; набір entitlements) → PlanPrice (валюта, сума Decimal, інтервал month/year). Enterprise — план без публічної ціни, з індивідуальною версією на клієнта.
+• AddOn + AddOnPrice (платні модулі, додаткові сайти, AI-пакети).
+• Subscription (бізнес 1:1, plan_version, price, стан, trial_ends_at, current_period_start/end, cancel_at_period_end, grace_ends_at, provider_subscription_id, version) + SubscriptionItem (додатки).
+• TrialPeriod (один trial на бізнес і обмеження на власника проти нескінченних пробних періодів; тривалість 14 днів — конфігурація платформи).
+• PlatformInvoice + PlatformInvoiceLine, SubscriptionPayment (провайдер, сума, статус, зовнішній id, idempotency), PaymentMethodRef (лише токен провайдера та останні 4 цифри).
+• PromoCode (знижка % або сума, застосовні плани, тривалість у періодах, ліміт активацій, термін дії) + PromoCodeRedemption.
+• AccessCode (Complimentary): у БД лише хеш коду (код показується один раз при створенні), префікс для пошуку, прив'язка до email (опційно), expires_at, max_redemptions, grant_duration (1/3/6/12 міс. або дні; «безстроково» лише з окремим платформеним дозволом), план гранту, причина, автор, revoked_at. ComplimentaryGrant (бізнес, код, період, статус active/expired/revoked).
+• BillingEvent (незмінний журнал усіх подій підписки) і ProviderWebhookEvent для дедуплікації webhooks.
+State machine підписки:
+З
+До
+Подія
+—
+trialing
+Створення бізнесу (без картки — за пропозицією)
+trialing
+active
+Користувач явно оформив платний тариф і оплата підтверджена сервером
+trialing
+expired
+Кінець trial без оплати (списання без згоди неможливе)
+active
+past_due
+Невдале продовження; провайдер робить повторні спроби
+past_due
+active
+Успішна повторна оплата
+past_due
+grace_period
+Вичерпано спроби; доступ зберігається N днів (конфігурація)
+grace_period
+expired
+Кінець grace
+active
+canceled
+Скасування набуває сили на кінець оплаченого періоду
+expired/canceled
+active
+Оплата — відновлення доступу без втрати даних
+будь-який
+complimentary
+Активація коду доступу або грант Super Admin; попередній стан запам'ятовується
+complimentary
+попередній / expired
+Кінець або відкликання гранту
+Пріоритет для entitlements: complimentary (активний) > active > trialing > past_due/grace_period (повний доступ + банер) > expired/canceled (обмежений набір).
+Обмежений доступ після закінчення (пропозиція, потребує рішення): вхід і перегляд даних — так; експорт — так; створення і редагування — ні; автоматизації та AI — пауза; публічний сайт — або працює ще N днів, або показує сторінку «тимчасово недоступний», але не видаляється. Видалення даних неактивного бізнесу — лише за окремою політикою зберігання з кількома попередженнями.
+Нагадування про кінець trial за 7, 3, 1 день і в день завершення — це ScheduledJob при створенні trial; список днів — конфігурація.
+Зміна цін: Super Admin публікує нову PlanVersion; нові підписки її отримують одразу; чинні — лише через «кампанію міграції»: повідомлення за N днів → застосування з наступного періоду (записується в BillingEvent). Grandfathering або перехід — рішення на кожну кампанію.
+Платіжні провайдери: інтерфейс BillingProviderAdapter (create_checkout, cancel, fetch_status, refund, verify_webhook); статус платежу підтверджується серверним запитом у провайдера, а не лише вхідним webhook. Якого провайдера підключити першим, залежить від юрисдикції компанії-власника UBP і валюти продажу (питання Q2). Дані карток ніколи не проходять через сервери UBP.
+Захист кодів доступу: код ≥ 20 випадкових символів з криптографічного генератора (secrets), хеш у БД, rate limit на активацію (за IP і акаунтом), блокування після серії невдалих спроб, перевірка email-прив'язки за підтвердженим email акаунта, атомарний лічильник активацій (UPDATE … WHERE redemptions < max). Користувачі не мають жодного ендпоінту для створення кодів. Усі дії з кодами — у Audit Log платформи.
+Тести: усі переходи state machine; повторний webhook; гонка двох активацій одноразового коду; зміна ціни не зачіпає чинні підписки; дані після expired на місці та експортуються; відкликання гранту повертає коректний стан; час тестується замороженим годинником.
+18. Localization
+Дві незалежні системи: мова інтерфейсу платформи (Django i18n, файли .po) та мови контенту бізнесу (структуровані таблиці перекладів у БД). Вони не залежать одна від одної: власник може працювати в англійському інтерфейсі над україномовним сайтом.
+Мова інтерфейсу: uk (основна) і en; вибір за пріоритетом профіль → cookie → Accept-Language → uk. Усі рядки в шаблонах, Python, JS (через JavaScriptCatalog), email-шаблонах, маніфестах модулів і помилках API позначені для перекладу з першого дня. CI перевіряє, що немає неперекладених рядків у uk і en. Сповіщення рендеряться мовою одержувача, а не автора дії.
+Мови контенту бізнесу: Business.primary_language + BusinessLanguage (додаткові мови зі статусом draft/published). На старті — uk і en, але модель не обмежує кількість мов.
+Зберігання перекладів контенту — окрема таблиця перекладів на кожну перекладну модель (абстрактна база в localization):
+• CatalogItemTranslation(item, language, name, description, seo_title, seo_description, status, source, source_hash, approved_by, approved_at); аналогічно для категорій, послуг, страв, курсів, пунктів меню навігації. UNIQUE(object, language).
+• Для сторінок — PageTextTranslation(page, language, block_uid, field_path, text, source_hash, status). Структура сторінки спільна для всіх мов; перекладається лише текст за стабільним block_uid. Якщо текст основною мовою змінився, source_hash не збігається → переклад позначається «застарілий», але не стирається.
+• Редагування однієї мови змінює лише її рядки — інші переклади фізично не зачіпаються.
+• Альтернативи: django-modeltranslation (колонки на кожну мову — нова мова = міграція всіх таблиць, відхилено); django-parler (такий самий підхід таблиць перекладів, але без статусу затвердження та source_hash; потребував би розширень); довільний JSON {"uk": …, "en": …} (заборонено ТЗ). Рекомендую власну невелику абстракцію.
+AI-переклад: завдання localization.translate створює переклади зі статусом ai_suggested; екран «Мови та переклади» показує оригінал і переклад поруч, дозволяє редагувати та затверджувати поштучно або пачкою. На публічному сайті видно лише approved; для інших — fallback на основну мову (налаштування: показувати оригінал або приховувати сторінку). Історія змін перекладу — в Activity Log. Валідатор чисел, цін, одиниць — див. розділ 13.
+Публічний сайт: URL /{lang}/… (основна мова — з префіксом або без, налаштування сайту), перемикач мови веде на відповідник тієї самої сторінки, локалізовані slug, SEO для кожної мови, hreflang і x-default, sitemap з альтернативами.
+Валюти, часові пояси, формати: довідники Language, Currency (ISO 4217, точність); ExchangeRate (джерело, дата, курс) — автоматичне оновлення за потреби, через integrations. Форматування дат, чисел і грошей — за локаллю читача, час — у часовому поясі бізнесу (публічний сайт, графіки) або користувача (особисті дані).
+Чому i18n — у Phase 2, а не 15: додати позначки перекладу та таблиці перекладів у вже написаний код і дані в рази дорожче. У Phase 15 залишається редактор перекладів, AI-переклад і повне вичитування англійської версії.
+19. Системні правила якості Core
+Усі 23 обов'язкові правила розділу 4 ТЗ закріплені в kernel і перевіряються автоматично, де це можливо.
+Правило
+Рішення
+Стабільні ідентифікатори
+UUIDv7 для всіх PK (сортовані за часом → добрі для B-tree індексів; не розкривають обсягів). Генерація в застосунку. Людські номери — DocumentSequence(business, key, prefix, next_value) з SELECT FOR UPDATE; номери без пропусків лише для фінансових документів
+Гроші через Decimal
+MoneyField = NUMERIC(18,2) + код валюти; тип Money у Python забороняє додавання різних валют; float у грошовому коді ловить лінтер
+Правила округлення
+ROUND_HALF_UP до точності валюти на рівні рядка; податок — від суми рядка; підсумок = сума округлених рядків. Режим налаштовується в конфігурації бізнесу
+Історичні ціни
+Price із valid_from/valid_to; знімок ціни в OrderItem; PlanVersion для тарифів
+Часові пояси
+USE_TZ=True, у БД лише timestamptz у UTC; «дати без часу» (дата проводки, ніч у готелі) — date; графіки роботи — локальний час + часовий пояс бізнесу (коректно переживають перехід на літній час)
+State machines
+Декларативний StateMachine у kernel (стани, переходи, guards, дозвіл на перехід, подія). Застосовується до замовлень, бронювань, платежів, рахунків, підписок, членства, сайтів, доменів, автоматизацій. Пряме присвоєння status поза машиною станів заборонене. Діаграми генеруються з коду в документацію
+Видалення та архівація
+Бізнес-об'єкти — archived_at (soft delete) із фільтрацією за замовчуванням; фінансові записи — невидальні (анулювання/сторно); фізичне видалення — лише за політикою зберігання або запитом суб'єкта персональних даних (анонімізація PII замість видалення сутностей, на які посилаються фінанси)
+Атомарні транзакції
+Кожен сервіс-метод, що змінює стан, — одна transaction.atomic(): дані + аудит + outbox. Зовнішні виклики (HTTP, email) — ніколи всередині транзакції, лише через події/задачі
+Конкурентне оновлення
+Оптимістичне блокування (поле version, UPDATE … WHERE version = n) для редагування користувачами; песимістичне (SELECT FOR UPDATE) для лічильників, залишків, лімітів, нумерації; обмеження БД (unique, exclusion, check) як остання лінія
+Ідемпотентність
+Idempotency-Key для API; унікальні зовнішні id (платежі, webhooks); ConsumerReceipt для подій; ключ кроку для workflow
+Стратегія міграцій
+Expand → migrate data → contract у різних релізах; жодного видалення/перейменування колонки в тому ж релізі, що й зміна коду; великі data-міграції — фоновими задачами пачками; індекси — CREATE INDEX CONCURRENTLY; lock_timeout для DDL; CI перевіряє наявність незгенерованих міграцій і небезпечні операції; кожна міграція тестується на копії prod-обсягу на staging
+Версіонування API / модулів / сумісність
+Розділи 8 і 10
+Tenant-scoped cache
+Ключі t:{business}:{namespace}:{version}:… через єдиний helper; окрема база Redis для кешу та брокера
+Retry і timeout фонових задач
+Розділ 11.1
+Структуроване логування
+JSON-логи в stdout (стандартний logging з JSON-форматером): timestamp, level, logger, message, correlation_id, business_id, user_id, module, event; PII та секрети маскуються фільтром
+Correlation ID
+Розділ 10; проходить через HTTP → сервіс → outbox → задача → workflow → сповіщення
+Метрики
+RED (rate, errors, duration) для HTTP; довжина черг і вік задач; вік найстарішої outbox-події; бізнес-метрики платформи
+Політика зберігання даних
+Реєстр RetentionPolicy за класами (фінансові, персональні, логи, activity, AI-промпти, outbox) із строками в конфігурації; щоденна задача очищення/анонімізації. Строки узгоджуються з юристом
+Експорт даних
+Реєстр Exporter від модулів (CSV, XLSX, PDF, повний архів бізнесу JSON+файли); фоново, з перевіркою прав, посилання на файл діє обмежений час; дія — в Audit Log. Залежність openpyxl (XLSX) та генератор PDF — на погодження
+Відновлення даних
+Рівні: soft-delete (користувач сам, N днів) → історія версій (сайти, конфігурації, автоматизації) → відновлення одного бізнесу з бекапу (розділ 22) → PITR усієї БД
+Контроль сумісності модулів
+Розділ 8.1
+20. Безпека
+Безпека будується шарами: сервер визначає tenant і права, база дублює ізоляцію через RLS, дані користувача ніколи не виконуються як код, а критичні дії записуються в аудит.
+Загроза
+Захист
+Доступ до даних іншого бізнесу (IDOR)
+Tenant-менеджери + RLS + складені FK + 404 замість 403 + автоматична isolation-матриця тестів
+Підбір паролів, credential stuffing
+Argon2 (argon2-cffi, на погодження), перевірка надійності пароля, rate limit за IP і акаунтом, прогресивна затримка, сповіщення про підозрілий вхід, 2FA (TOTP) — обов'язкова для Super Admin, опційна/примусова за політикою бізнесу
+Крадіжка сесії
+Secure, HttpOnly, SameSite=Lax cookie; ротація сесії при вході; обмежений час життя; список активних сесій із відкликанням; окремий домен для Super Admin
+CSRF
+Вбудований захист Django для сесійних запитів (у т.ч. API з власного фронтенду); API-ключі — без cookie
+XSS
+Автоекранування шаблонів; жодного `
+SQL Injection
+Лише ORM та параметризовані запити; raw SQL — лише в селекторах із рев'ю; фільтри та сортування — зі списку дозволених полів
+Виконання коду користувача
+Немає жодного місця, де користувач задає JS/Python/SQL. Умови workflow, формули проводок і конфігуратора — власний обмежений інтерпретатор структурованих виразів (AST у JSON), не eval. Шаблони сповіщень бізнесу — у пісочниці з обмеженим набором змінних
+SSRF
+Єдиний HTTP-клієнт для вихідних запитів із забороною приватних/локальних діапазонів після DNS-резолву, лише https, тайм-аути, ліміт розміру; Ollama — у внутрішній мережі, недоступна для користувацьких URL
+Небезпечні файли
+Розділ 12: карантин, MIME за вмістом, перекодування зображень, Content-Disposition: attachment для не-зображень, окремий домен для користувацького контенту
+Підроблені webhooks і повторне виконання
+HMAC-підпис, вікно часу, дедуплікація за id події провайдера, серверне підтвердження статусу платежу; ідемпотентність усіх критичних операцій
+Витік секретів
+Платформені секрети — у секрет-менеджері/змінних середовища, не в Git; секрети бізнесів — envelope-шифрування в SecretStore; маскування в логах, аудиті та API; сканування секретів у CI
+Зловживання збоку підтримки
+Impersonation лише з причиною, обмеженням часу, банером, аудитом у бізнесі; небезпечні операції Super Admin (видалення, безстроковий грант, зміна цін) — з повторним введенням 2FA
+Зловживання ресурсами
+Rate limiting, ліміти одночасних задач на бізнес, CAPTCHA на публічних формах (провайдер — питання), ліміти розміру запитів
+Залежності
+Закріплені версії з хешами, автоматичне сканування вразливостей (pip-audit, Dependabot) та образів Docker
+HTTP-заголовки: HSTS, X-Content-Type-Options, Referrer-Policy, frame-ancestors (без вбудовування Dashboard в iframe), Permissions-Policy.
+Privacy: політика конфіденційності й умови використання з версіями (LegalDocumentVersion) і згодами (ConsentRecord: хто, на що, яка версія, коли); cookie consent на сайтах бізнесів і платформі; експорт персональних даних суб'єкта; видалення/анонімізація за політикою зберігання. Ролі: UBP — обробник даних клієнтів бізнесу та володілець даних своїх користувачів. Юридичні тексти та строки потребують перевірки юристом (Закон України «Про захист персональних даних»; GDPR — якщо є клієнти з ЄС).
+Процес: чек-лист безпеки в кожному PR з новим ендпоінтом; статичний аналіз (bandit); зовнішній пентест перед комерційним запуском (Phase 18).
+21. Тестування
+Найцінніший тест платформи — автоматична isolation-матриця: вона сама знаходить кожен ендпоінт і перевіряє, що член бізнесу A не бачить і не змінює дані бізнесу B. Новий ендпоінт потрапляє в неї без ручної роботи.
+Рівень
+Інструмент
+Що перевіряє
+Unit
+pytest
+Чиста логіка: ціноутворення, округлення, state machines, умови workflow, міграції блоків, валідатори AI
+Сервісні
+pytest-django + реальний PostgreSQL
+Бізнес-операції з транзакціями, аудитом, outbox (SQLite заборонений: RLS, exclusion constraints, JSONB)
+API
+DRF APIClient
+Контракти, коди помилок, пагінація, idempotency, If-Match, throttling; порівняння OpenAPI-схеми
+Isolation-матриця
+Генеровані тести з роутера
+Для кожного ендпоінту і методу: чужий id → 404, чужий id в тілі → відхилено, списки не містять чужих записів; кожен ендпоінт має required_permission
+RLS
+pytest на рівні SQL
+Усі tenant-таблиці мають політику; без app.business_id запит повертає 0 рядків
+Фонові задачі
+Celery eager + інтеграційний режим
+Задача без business_id не ставиться; задача не бачить чужих даних; повтор ідемпотентний
+Конкуренція
+pytest із потоками та transaction=True
+Подвійне бронювання, дві активації коду, ліміти entitlements, нумерація, залишки
+Контракти подій
+Зафіксовані схеми
+Несумісна зміна схеми події без нової версії ламає CI
+Архітектурні
+import-linter / власний тест
+Межі шарів, імпорт лише public.py, граф залежностей модулів без циклів
+Міграції
+pytest + перевірка makemigrations --check
+Міграції застосовуються на порожню та попередню схему; небезпечні операції позначені
+E2E
+Playwright
+Ключові сценарії: реєстрація → бізнес → сайт з шаблону → публікація → замовлення на сайті → обробка в Dashboard; запрошення працівника; Builder; Workflow; trial → оплата (sandbox)
+Responsive
+Playwright
+Ширини 320, 375, 390, 430, 768, 1024, 1280, 1440, 1920 px; відсутність горизонтального скролу, скріншот-тести ключових екранів у світлій і темній темах
+Доступність
+Playwright + axe-core
+Ціль WCAG 2.2 AA: контраст, підписи, клавіатурна навігація; автоматика ловить лише частину проблем, тому ручна перевірка ключових екранів
+Безпека
+pytest + bandit + pip-audit
+XSS-вектори у блоках, завантаження файлів, SSRF, підроблені webhooks, підбір кодів
+Навантажувальні
+Інструмент на погодження (наприклад, Locust)
+Перед Phase 18: публічні сайти, релей outbox, черги
+Фікстури: фабрики з обов'язковим tenant-контекстом (наприклад, factory_boy — на погодження), стандартний набір «два бізнеси, користувач із різними ролями в кожному», заморожений час для trial/таймерів, фейкові адаптери для платежів, AI, email.
+Правила CI: лінтер і форматер (вибір інструменту — на погодження, наприклад ruff), типізація сервісного шару (mypy — на погодження), усі тести, isolation-матриця, міграції, OpenAPI-diff, переклади, сканування секретів. Покриття не є самоціллю; обов'язковими є тести на кожне правило доступу, кожен перехід state machine і кожну фінансову формулу.
+22. Резервне копіювання й відновлення
+Пропоновані цілі на старті: RPO ≤ 15 хв (втрата даних не більше за 15 хвилин) і RTO ≤ 4 год (відновлення сервісу). Це припущення для невеликого бюджету інфраструктури; остаточні цифри — ваше рішення.
+Що
+Як
+Зберігання (пропозиція)
+PostgreSQL
+Щоденний повний фізичний бекап + безперервне архівування WAL → point-in-time recovery. Інструмент: pgBackRest або WAL-G, або керована БД хмарного провайдера з PITR (питання)
+WAL — 14 днів; щоденні — 30 днів; місячні — 12 міс.
+Об'єктне сховище
+Версіонування бакетів + реплікація в інший регіон/провайдера
+Видалені версії — 30 днів
+Redis
+Не джерело істини: кеш і черги відновлюються з БД (outbox, ScheduledJob, WorkflowTimer)
+Без бекапу; AOF для брокера — бажано
+Конфігурація та секрети
+Інфраструктура як код у Git; секрети — у секрет-менеджері; майстер-ключ SecretStore — окрема офлайн-копія
+Безстроково
+Захист бекапів: шифрування, окремий акаунт/ключі з правом лише запису (захист від видалення зловмисником або ransomware), object lock де доступно. Бекап без доступу до майстер-ключа не дасть розшифрувати секрети бізнесів — це враховано в runbook.
+Контроль: кожен бекап → ops.BackupRecord (час, розмір, статус, контрольна сума); відсутність успішного бекапу за 24 год або затримка архівування WAL → алерт. Статус видно в Super Admin → Monitoring.
+Тестове відновлення: автоматично щотижня — розгортання останнього бекапу в ізольованому середовищі, запуск міграцій і набору перевірок цілісності (баланс проводок, кількість записів, вибірка файлів); раз на квартал — ручна вправа повного відновлення з виміром фактичного RTO.
+Сценарії відновлення (runbooks у docs/):
+1.  Користувач видалив об'єкт → відновлення з «кошика» (soft delete) або з історії версій самостійно.
+2.  Помилка в даних одного бізнесу (баг, невдалий імпорт) → PITR у тимчасову БД → логічний експорт тільки цього бізнесу → контрольоване відновлення потрібних таблиць за business_id з аудитом. Інші бізнеси не зачіпаються. Фінансові дані не перезаписуються, а виправляються коригувальними проводками.
+3.  Збій або втрата сервера БД → перемикання на репліку (коли буде) або відновлення з бекапу + WAL.
+4.  Втрата регіону/провайдера → відновлення в іншому регіоні з реплікованих бекапів за інфраструктурою як кодом.
+Після відновлення релей outbox автоматично доставляє недоставлені події; споживачі ідемпотентні, тому повтори безпечні. Платежі звіряються з провайдером за період втрати (задача reconciliation).
+23. Розгортання і масштабування
+Один Docker-образ застосунку запускається в кількох ролях; кожна роль масштабується незалежно. Це дає гнучкість мікросервісів у масштабуванні без їхньої складності в коді.
+Роль
+Команда
+Масштабування
+web
+Gunicorn (WSGI)
+Горизонтально, за навантаженням
+public-web
+Той самий образ, окремий пул для публічних сайтів
+Окремо від Dashboard: пік трафіку на сайті не гальмує адмінку (на старті може бути разом із web)
+worker-*
+Celery з окремими чергами (critical, outbox, default, notifications, workflows, ai, heavy)
+Кожна черга — своя кількість воркерів
+beat
+Celery beat
+Рівно один екземпляр
+migrate
+Одноразова задача перед деплоєм: міграції + синхронізація реєстрів (модулі, дозволи, події)
+—
+Інфраструктура
+PostgreSQL, Redis (кеш) + Redis (брокер), об'єктне сховище, reverse proxy з TLS, Ollama (окремий хост за потреби GPU)
+Див. нижче
+Середовища: local (Docker Compose з PostgreSQL, Redis, MinIO, Mailpit, опційно Ollama) → staging (копія prod-інфраструктури, анонімізовані дані, sandbox платіжних провайдерів) → production. Конфігурація — лише через змінні середовища (12-factor).
+CI/CD (GitHub Actions): PR → лінти, тести, архітектурні перевірки, збірка образу → merge → автодеплой на staging + E2E → ручне підтвердження → production. Деплой без простою: rolling update + health-checks; міграції за схемою expand/contract сумісні з попередньою версією коду; відкат — попередній образ без відкату схеми. Небезпечні функції викотуються за Feature Flag.
+Хостинг (питання): на старті достатньо 1–2 VPS з Docker Compose + керована PostgreSQL + S3-сумісне сховище. Kubernetes — не раніше за появу реальної потреби (додає складності без практичної причини на старті). Вибір провайдера залежить від бюджету і вимог щодо локалізації даних.
+Моніторинг (питання): помилки — Sentry або самохостинг GlitchTip; метрики — Prometheus + Grafana; логи — Loki або керований сервіс; uptime-моніторинг публічних сайтів. Усе це — інфраструктура поза погодженим стеком, тому потребує вашого рішення.
+Шлях масштабування (у порядку появи потреби):
+1.  Горизонтальне масштабування web і воркерів (стан у БД/Redis, файли в S3 — сервери взаємозамінні).
+2.  Кеш опублікованих сторінок у Redis + CDN перед публічними сайтами та медіа.
+3.  PgBouncer у transaction-режимі (сумісний із SET LOCAL для RLS).
+4.  Партиціонування журналів за часом (OutboxEvent, ActivityEntry, AuditEntry, WorkflowStepRun, AIRequest).
+5.  Read-репліка PostgreSQL для аналітики, експортів і звітів; агрегати аналітики в окремих таблицях, що оновлюються подіями.
+6.  Винесення окремих модулів у сервіси — лише за доведеної потреби; межі за public.py і подіями це дозволяють. Перший кандидат — публічний рендеринг сайтів або AI.
+7.  Для дуже великих клієнтів Enterprise — окрема інсталяція (той самий код, інша БД).
+Django 5.2 LTS підтримується до квітня 2028 року; у плані закладено перехід на наступну LTS-версію до цієї дати (оцінка — окремий етап).
+24. Поетапний план реалізації
+Усі 19 фаз ТЗ збережено; пропоную три зміни порядку (потребують вашого затвердження, див. Q1): універсальні бізнес-сутності (ТЗ Phase 8) — перед сайтами, бо шаблони мають показувати живі дані; SaaS Billing (ТЗ Phase 13) — перед бухгалтерією та AI, бо без нього неможливий комерційний бета-запуск; інфраструктура Entitlements, i18n і Module Registry — у Core (Phase 2). Кожна фаза завершується «воротами» (gate) — критеріями переходу.
+1.  Phase 0 — Architecture Design (цей документ). Gate: ваше затвердження + відповіді на питання розділу 27 + затверджений список залежностей.
+2.  Phase 1 — Project Foundation: чистий Django 5.2-проєкт, структура шарів, Docker Compose, PostgreSQL, Redis, Celery, MinIO, CI (лінти, тести, архітектурні перевірки), структуровані логи, health-checks, Tailwind-збірка, ADR-шаблон. Gate: docker compose up + зелений CI.
+3.  Phase 2 — Platform Kernel: kernel, identity, businesses, access, modules (реєстр і активація), configuration (конфіги, флаги, секрети), entitlements (зі статичним тарифом), events + outbox, audit, files, notifications (in-app + email), localization (інфраструктура), search (база), api, ops; RLS. Gate: isolation-матриця зелена, Core Quality Gate ТЗ (розділ 25) пройдений.
+4.  Phase 3 — Business Dashboard + дизайн-система: компоненти (світла/темна тема), каркас Dashboard з навігацією з реєстру, команда та ролі, налаштування бізнесу, каркас Super Admin. Спочатку макети на затвердження (ТЗ 27.3). Gate: затверджені макети, responsive-тести.
+5.  Phase 4 — Module Registry UI: каталог модулів, активація/деактивація, залежності, доступність за тарифом; Super Admin → Modules. Gate: тест «деактивація → реактивація без втрати даних».
+6.  Phase 5 — Universal Business Core (у ТЗ — Phase 8): parties, catalog, orders, bookings, payments, finance, staff + capability inventory, storefront, fulfillment, promotions, reviews, tasks. Gate: тести конкуренції та грошей.
+7.  Phase 6 — Website System (ТЗ Phase 5): сайти, сторінки, ревізії, рендеринг, публікація, SEO, домени, SSL. Gate: публічний сайт на власному домені з HTTPS.
+8.  Phase 7 — Template System (ТЗ Phase 6): реєстр блоків, теми, шаблони з живими даними.
+9.  Phase 8 — Visual Builder (ТЗ Phase 7): редактор із командами, undo/redo, автозбереження, історія, мобільний режим. Спочатку прототип. Gate: E2E сценарій «шаблон → редагування → публікація → відкат».
+10.  Phase 9 — Industry Modules (ТЗ Phase 9): Restaurant, Retail, Services, Manufacturing, Hospitality (пропонований порядок — питання Q3).
+11.  Phase 10 — Education & Events (ТЗ Phase 10): capability programs + модулі education, events.
+12.  Phase 11 — SaaS Billing (У ТЗ — Phase 13): тарифи, підписки, trial, платежі, промокоди, Complimentary Access. Gate: закритий комерційний бета-запуск можливий.
+13.  Phase 12 — Accounting (ТЗ Phase 11): журнал проводок, план рахунків, правила проведення, звіти, податкові профілі, зарплата. Gate: валідація професійним бухгалтером.
+14.  Phase 13 — AI Orchestrator (ТЗ Phase 12): адаптери Gemini і Ollama, AI-завдання, пропозиції, помічник.
+15.  Phase 14 — Workflow Automation (ТЗ Phase 14): двигун, редактор, шаблони, ліміти.
+16.  Phase 15 — Localization (ТЗ Phase 15): редактор перекладів, AI-переклад, повна англійська версія інтерфейсу.
+17.  Phase 16 — Integrations & Operations (ТЗ Phase 16): зовнішні інтеграції, підтримка, розширений моніторинг. Увага: бекапи та базовий моніторинг працюють з першого дня staging/prod, а не з цієї фази.
+18.  Phase 17 — Additional Industries (ТЗ Phase 17): Construction, Logistics, Tourism, Beauty, Auto Service та інші.
+19.  Phase 18 — Production Hardening (ТЗ Phase 18): навантажувальні тести, пентест, аудит доступності, юридична перевірка документів, відновлення з бекапу з виміром RTO. Gate: критерії готовності розділу 29 ТЗ.
+Щоб швидше отримати перший корисний продукт, можна робити фази 5–9 «вертикальним зрізом» на одній галузі (наприклад, Restaurant: мінімальний каталог → сайт з шаблону → замовлення), а потім розширювати по ширині. Це не скасовує жодної фази — лише змінює порядок робіт усередині них (питання Q1).
+25. Технічні ризики та альтернативи
+Найбільший ризик — не технічний, а обсяг: ТЗ описує кілька продуктів рівня окремих компаній (конструктор сайтів, ERP, бухгалтерія, no-code автоматизація). Архітектура дозволяє робити їх послідовно, але не зменшує їхній обсяг.
+Ризик
+Ймовірність / вплив
+Зменшення
+Обсяг робіт до першого доходу занадто великий
+Висока / високий
+Вертикальний зріз на одній галузі; Billing перед Accounting/AI; gates між фазами
+Витік даних між бізнесами
+Середня / критичний
+Два рівні (менеджери + RLS), складені FK, isolation-матриця в CI
+Visual Builder на Vanilla JS/Alpine стає важкопідтримуваним
+Середня / високий
+Чисте ядро команд без DOM, тести ядра, серверний рендер прев'ю, прототип до реалізації. Альтернатива (не в стеку): окремий редактор на сучасному фреймворку — лише за вашим рішенням, якщо прототип покаже проблеми
+Юридична неточність податкових розрахунків
+Висока / високий
+Правила як версіоновані дані, валідація бухгалтером, чітке формулювання «дані для звітності», а не «звітність»
+Фіскалізація (ПРРО) обов'язкова для частини клієнтів
+Висока / високий для Retail/Restaurant
+Інтеграція з готовим сервісом ПРРО через integrations (питання Q8)
+Втрата подій або дублі дій
+Середня / високий
+Outbox, ідемпотентні споживачі, DB-таймери замість Celery eta, моніторинг віку outbox
+Галюцинації AI потрапляють у дані
+Середня / середній
+AISuggestion + людське підтвердження + grounded-валідатори
+Вартість AI виходить за межі тарифу
+Середня / середній
+AI-кредити, денний бюджет платформи, аварійний вимикач, Ollama для масових завдань
+Ollama потребує GPU та окремої інфраструктури
+Висока / середній
+Окремий хост, обмежена паралельність, fallback на Gemini де дозволено (питання Q9)
+RLS ускладнює міграції та налагодження
+Середня / низький
+Шаблон політики в базовій міграції, тест «немає таблиць без політики», окрема роль для платформних задач
+Ліміти Let's Encrypt і зловживання власними доменами
+Низька / середній
+Випуск лише для верифікованих доменів, ліміт доменів за тарифом
+Розростання журналів (audit, activity, outbox, workflow)
+Висока / середній
+Партиціонування за часом і політики зберігання з першого дня
+Модулі поступово «проростають» один в одного
+Висока / високий в довгій перспективі
+import-linter у CI, public.py, рев'ю змін маніфестів, ADR для кожної нової міжмодульної залежності
+Одна команда/один розробник — знання в голові
+Середня / високий
+ADR, runbooks, цей документ, автогенерована документація реєстрів
+Відхилені альтернативи (зведення):
+Рішення
+Альтернатива
+Чому не обрано
+Modular Monolith
+Мікросервіси
+Заборонено ТЗ без обґрунтування; розподілені транзакції та операційна складність без вигоди на старті
+Спільна схема + RLS
+Схема на бізнес
+Міграції × N, складно з користувачем у кількох бізнесах
+UUIDv7
+Автоінкремент / UUIDv4
+Автоінкремент розкриває обсяги і ускладнює перенесення; v4 погано для індексів
+Outbox + Celery
+Django signals / Kafka
+Сигнали гублять події; Kafka — зайва інфраструктура
+Каталог: база + 1:1 розширення + JSONB зі схемою
+Широка таблиця / EAV / MTI
+Розділ 4.8
+Власна RBAC
+django-guardian / Groups
+Розділ 7
+Таблиці перекладів
+modeltranslation / parler / JSON
+Розділ 18
+Серверний рендер блоків
+Клієнтський рендер / SPA
+SEO, безпека, погоджений стек
+Двигун workflow на Celery
+Temporal / Airflow
+Новий стек; потреби UBP покриває свій інтерпретатор + DB-стан
+PostgreSQL FTS
+OpenSearch / Meilisearch
+Зайва інфраструктура на старті; інтерфейс дозволяє заміну
+26. Архітектурний аудит
+На всі контрольні питання (12 із Завдання №1, §17 і 18 із ТЗ, §26; дублі об'єднано) відповідь позитивна. Чотири відповіді (12, 16, 20, 21) спершу були частковими, і архітектуру було переглянуто — вони позначені нижче.
+#
+Питання
+Відповідь
+Механізм
+1
+Додати нову галузь без зміни Core?
+Так
+Новий застосунок у industries/ + маніфест; 1:1 розширення, реєстри типів позицій/замовлень/бронювань/блоків/тригерів (розд. 8, 9)
+2
+Вимкнути модуль без втрати даних?
+Так
+Активність — дані BusinessModule, таблиці залишаються; FK лише зверху вниз (розд. 3, 8.1)
+3
+Один користувач — кілька бізнесів з різними ролями?
+Так
+Membership + ролі на рівні бізнесу (розд. 4.5, 7)
+4
+Змінювати тарифи без зміни коду?
+Так
+PlanVersion + entitlements як дані (розд. 8.4, 17)
+5
+Змінити тариф без втрати даних?
+Так
+Зниження → suspended_by_plan, не видалення (розд. 8.4)
+6
+Додати нового AI-провайдера без переписування модулів?
+Так
+ProviderAdapter; модулі знають лише ключ AI-завдання (розд. 13)
+7
+Додати новий канал сповіщень?
+Так
+ChannelAdapter + шаблони за каналом (розд. 4.14)
+8
+Додати новий блок Website Builder?
+Так
+Реєстр BlockTypeDefinition у модулі (розд. 14)
+9
+Додати новий тригер автоматизації?
+Так
+Подія з public_to_workflows або NodeTypeDefinition (розд. 11, 16)
+10
+Змінити дизайн конструктора без переписування логіки?
+Так
+Ядро команд відокремлене від UI; сайти — теми з токенами (розд. 14)
+11
+Централізовано змінювати дозволи?
+Так
+Реєстр дозволів + AccessService + access_version для миттєвої інвалідації (розд. 7)
+12
+Фонові задачі захищені від доступу до чужого бізнесу?
+Так (переглянуто)
+TenantTask + RLS у задачах; виправлення: платформні задачі винесені в окремий PlatformTask з окремою роллю БД, щоб звичайна задача не могла обійти RLS (розд. 6, 11.1)
+13
+Безпечно оновлювати БД / виконувати міграції?
+Так
+Expand/contract, CONCURRENTLY, lock_timeout, перевірки в CI, тест на staging (розд. 19)
+14
+Зберігається історія фінансових операцій?
+Так
+Незмінні проводки + сторно, анулювання рухів, закриті періоди, BillingEvent, Audit Log (розд. 15, 17)
+15
+Додавати інтеграції без переписування Core?
+Так
+IntegrationDefinition + IntegrationAdapter (розд. 4.18)
+16
+Розширювати модулі без порушення інших?
+Так (переглянуто)
+public.py + версіоновані події; виправлення: додано контрактні тести схем подій та OpenAPI-diff у CI, бо без них контракти ламалися б непомітно (розд. 21)
+17
+Переносити дані бізнесу між середовищами без порушення ізоляції?
+Так
+Логічний експорт/імпорт бізнесу з новими id і анонімізацією PII (розд. 6)
+18
+Відновити дані після помилки або збою?
+Так
+Чотири рівні відновлення, PITR, відновлення одного бізнесу, щотижневі тестові відновлення (розд. 22)
+19
+Масштабувати фонові процеси незалежно від веб-запитів?
+Так
+Окремі ролі та черги Celery (розд. 11.1, 23)
+20
+Затримки та нагадування не втрачаються і не дублюються?
+Так (переглянуто)
+Перший варіант використовував Celery eta, який з Redis-брокером ненадійний для довгих затримок. Виправлення: ScheduledJob/WorkflowTimer у PostgreSQL + унікальність кроків (розд. 11.1, 16)
+21
+Автоматизації не отримують більше прав, ніж має їхній автор?
+Так (переглянуто)
+Виправлення: дії виконуються від workflow:<id> із правами, обмеженими правами автора; втрата прав → пауза (розд. 16)
+Залишкові слабкі місця, які архітектурою не закрити:
+• Кабінет кінцевого клієнта на сайті бізнесу не описаний у ТЗ, але потрібен Education, Events, Hospitality. Резервую в архітектурі окрему tenant-scoped сутність CustomerAccount (зв'язок із Party), щоб не змішувати клієнтів бізнесу з користувачами платформи. Рішення — Q4.
+• Якість Builder на погодженому стеку не доведена — потрібен прототип на початку Phase 8.
+• Юридичні строки зберігання, податкові правила й фіскалізація вимагають фахівців; архітектура лише робить їх конфігурованими.
+27. Питання, що потребують вашого рішення
+Без відповідей на Q1, Q5, Q10 і Q11 Phase 1 почати не можна; решта потрібна до відповідної фази. До затвердження я не створюю файлів проєкту, не встановлюю залежності і не пишу код.
+#
+Питання
+Моя рекомендація
+Коли потрібно
+Q1
+Затвердити зміни порядку фаз (Universal Core перед сайтами; Billing перед Accounting/AI; Entitlements, i18n, Module Registry у Phase 2) і підхід «вертикальний зріз»?
+Так, усі три зміни + зріз
+До Phase 1
+Q2
+Юридична особа та країна платформи, валюта підписок (USD чи UAH) і перший платіжний провайдер для підписок UBP. А також: які провайдери підключатимуть бізнеси для своїх клієнтів
+Залежить від юрисдикції; архітектура нейтральна до провайдера
+До Phase 5 (клієнтські) і Phase 11 (платформа)
+Q3
+Яка галузь перша для вертикального зрізу і порядок решти у Phase 9?
+Restaurant або Services (найбільше покривають Core)
+До Phase 5
+Q4
+Чи потрібен кабінет кінцевого клієнта на сайті бізнесу (історія замовлень, кабінет студента, квитки)? У ТЗ цього немає
+Так, як окремий tenant-scoped CustomerAccount; реалізація — разом із Education/Events
+До Phase 5 (модель), реалізація — Phase 10
+Q5
+Стартова цінова модель: $20 (ТЗ v5.0) чи Starter $29 / Professional $59 / Business $99 / Enterprise (Завдання №1)? І які ліміти в кожному тарифі
+Архітектура підтримує обидва; потрібно лише для наповнення даних і стартових entitlements
+До Phase 2 (ключі entitlements), ціни — до Phase 11
+Q6
+Trial без картки? Скільки днів grace period? Чи працює публічний сайт після закінчення підписки і скільки? Через скільки можна видаляти дані неактивного бізнесу (якщо взагалі)?
+Без картки; grace 7 днів; сайт працює ще 14 днів; дані — не раніше 12 міс. з попередженнями
+До Phase 11
+Q7
+Education і Events — два модулі (Завдання №1) чи один (ТЗ v5.0)?
+Два на спільному programs
+До Phase 10
+Q8
+Чи потрібна фіскалізація (ПРРО) для українських клієнтів Retail/Restaurant і в якій фазі?
+Інтеграція з готовим сервісом ПРРО, не власна реалізація; потрібна юридична консультація
+До Phase 9
+Q9
+Де працюватиме Ollama (власний сервер із GPU, оренда, спочатку лише локально)? Які AI-завдання мають бути local_only? Чи зберігати тексти промптів і скільки?
+На старті Gemini + Ollama на окремому хості пізніше; промпти — 30 днів
+До Phase 13
+Q10
+Затвердити залежності поза базовим стеком. Runtime: psycopg 3, gunicorn, django-storages + boto3, argon2-cffi, cryptography, jsonschema, nh3, python-magic, Pillow, drf-spectacular, django-filter, httpx (Ollama), openpyxl, генератор PDF (вибір), SortableJS (фронтенд). Dev: ruff, mypy, import-linter, factory_boy, hypothesis, time-machine, pip-audit, bandit, axe-core
+Кожна закриває конкретну вимогу ТЗ дешевше за власну реалізацію; можна затвердити частково
+До Phase 1
+Q11
+Інфраструктура: хостинг, керована PostgreSQL чи власна, S3-провайдер, reverse proxy (Caddy чи Nginx), бекапи (pgBackRest/WAL-G чи вбудовані), моніторинг помилок (Sentry чи GlitchTip), email-провайдер, CAPTCHA
+VPS + керована PostgreSQL з PITR + Caddy + Sentry/GlitchTip
+До Phase 1 (локально — Docker), до першого staging
+Q12
+Увімкнути PostgreSQL RLS з Phase 2?
+Так
+До Phase 2
+Q13
+Цільові RPO/RTO
+RPO 15 хв, RTO 4 год
+До першого prod
+Q14
+Ринки: лише Україна чи також ЄС (GDPR, вимоги до розміщення даних)?
+Проєктувати з урахуванням GDPR від початку
+До вибору хостингу
+Q15
+Доступ підтримки до даних бізнесу (impersonation): за замовчуванням лише читання? Чи потрібна згода власника бізнесу?
+Лише читання; запис — лише з прапорцем згоди власника
+До Phase 3
+Q16
+Домен платформи та формат піддоменів для сайтів бізнесів (наприклад, {slug}.site-домен, окремий від домену Dashboard)
+Окремий домен для сайтів клієнтів (ізоляція cookie від Dashboard)
+До Phase 6
+Статус: Phase 0 завершено. Чекаю на вашу перевірку та затвердження; до окремого дозволу до Phase 1 не переходжу.
