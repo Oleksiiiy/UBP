@@ -1,0 +1,1 @@
+"""DRF API of the {{ app_name }} module: serializers, views, urls."""
